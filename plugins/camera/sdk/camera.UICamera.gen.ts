@@ -6,7 +6,7 @@
 // bits first), anything else (a list, an object, a union, Json) as JSON; null clears one that may
 // be absent. The native glue decodes it by the contract.
 
-import { HostNodeElement, _toFile, type ElementStyle, type File, type Listener } from "lecodes-sdk/plugin"
+import { HostNodeElement, _toFile, type File, type HostNodeStyle, type Listener } from "lecodes-sdk/plugin"
 import type { CameraEvents, CameraProps, Facing, FlashMode } from "../contract"
 
 /** What the halves register under: the node's kind. */
@@ -15,7 +15,7 @@ export const NAME = "camera"
 export const VERSION = 2
 
 /** The node's styles: its box's, and the ones its host reads (the contract's `styles`). */
-export type UICameraNodeStyle = ElementStyle
+export type UICameraNodeStyle = HostNodeStyle
 
 // ---- the element ----------------------------------------------------------------------------------
 

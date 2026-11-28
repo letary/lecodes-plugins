@@ -6,7 +6,7 @@
 // bits first), anything else (a list, an object, a union, Json) as JSON; null clears one that may
 // be absent. The native glue decodes it by the contract.
 
-import { HostNodeElement, type Color, type ElementStyle, type Listener } from "lecodes-sdk/plugin"
+import { HostNodeElement, type Color, type HostNodeStyle, type Listener } from "lecodes-sdk/plugin"
 import type { TabBarEvents, TabBarProps, TabItem } from "../contract"
 
 /** What the halves register under: the node's kind. */
@@ -15,7 +15,7 @@ export const NAME = "tabbar"
 export const VERSION = 1
 
 /** The node's styles: its box's, and the ones its host reads (the contract's `styles`). */
-export type GlassTabBarNodeStyle = ElementStyle & {
+export type GlassTabBarNodeStyle = HostNodeStyle & {
   tintColor?: Color,
   color?: Color,
 }
