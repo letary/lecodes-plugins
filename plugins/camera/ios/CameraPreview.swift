@@ -4,7 +4,9 @@
 //  The ONE camera preview behind both surfaces of the plugin (contract.d.ts): the fullscreen view
 //  "camera" (CameraViewInstance) and the host node "camera" (CameraNodeInstance, a box of a screen's
 //  layout) each wrap a CameraPreview — the capture session, the preview layer (aspect-fill, clipped
-//  to the view), the facing switch, the still capture. The surfaces differ only in WHEN the session
+//  to the view), the facing switch, the still capture, the flash (the contract's `flashMode`, a
+//  setting kept across a switch: fired for a photo by its capture settings — "on" / "auto" — or lit
+//  as a lamp — "torch", the torch of the session's own camera — wherever the camera shown has it). The surfaces differ only in WHEN the session
 //  starts (CameraPlugin.swift says why): `start()` once, and from then on the session runs while the
 //  view is in a window.
 //
@@ -39,6 +41,18 @@ extension Optional where Wrapped == Facing {
 /// surfaces: each surface's generated enum has them as cases.
 protocol CameraCode: PluginCode {
     static var failed: Self { get }
+    static var unavailable: Self { get }
+}
+
+/// Why a camera is not the one shown: the device has none of that facing (nothing changed), or it
+/// could not be opened — with the words `error` says it in.
+enum CameraProblem {
+    case unavailable(String)
+    case failed(String)
+
+    var message: String {
+        switch self { case .unavailable(let message), .failed(let message): return message }
+    }
 }
 extension CameraViewCode: CameraCode {}
 extension UICameraNodeCode: CameraCode {}
@@ -53,6 +67,11 @@ final class CameraPreview: UIView {
     private let photoOutput = AVCapturePhotoOutput()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var facingMode: CameraFacingMode
+    /// What the flash is set to do: it does, wherever the camera shown has the mode.
+    private var flashMode: FlashMode
+    /// The lamp is wanted lit. Each block of the session queue takes the value of the moment it is
+    /// queued, so the last one queued leaves the last value written.
+    private var torch: Bool { flashMode == .torch }
     /// `start()` ran: the camera is (being) attached, and the session runs while in a window.
     private var started = false
     private var didShutdown = false
@@ -62,8 +81,9 @@ final class CameraPreview: UIView {
 
     // MARK: - Init
 
-    init(facingMode: CameraFacingMode = .back) {
+    init(facingMode: CameraFacingMode = .back, flashMode: FlashMode = .off) {
         self.facingMode = facingMode
+        self.flashMode = flashMode
         super.init(frame: .zero)
         // Aspect-fill overflows the layer: the preview never leaves the view's box.
         clipsToBounds = true
@@ -129,13 +149,28 @@ final class CameraPreview: UIView {
     }
 
     private func run() {
-        Self.sessionQueue.async { [session] in
+        Self.sessionQueue.async { [session, torch] in
             if !session.isRunning { session.startRunning() }
+            // A session that starts puts its camera's torch out: lit again here.
+            Self.light(torch, session)
         }
+    }
+
+    /// On the session queue: the torch of the session's camera lit or put out — where it has one,
+    /// and the system lets it be lit (not while the LED is too hot).
+    private static func light(_ on: Bool, _ session: AVCaptureSession) {
+        guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch else { return }
+        let mode: AVCaptureDevice.TorchMode = on ? .on : .off
+        guard device.torchMode != mode, !on || device.isTorchAvailable else { return }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.torchMode = mode
+        device.unlockForConfiguration()
     }
 
     private static func stop(_ session: AVCaptureSession, releasing preview: AVCaptureVideoPreviewLayer? = nil) {
         sessionQueue.async {
+            // The torch is the preview's: it goes out with it (the setting stays, for the next run).
+            light(false, session)
             if session.isRunning { session.stopRunning() }
             preview?.session = nil
             // The block's strong captures release the session and the preview layer
@@ -143,31 +178,42 @@ final class CameraPreview: UIView {
         }
     }
 
-    /// The session's input becomes the camera at `position` (and the photo output is there); a
-    /// problem goes to `onError` on the main thread.
-    private func attach(_ position: AVCaptureDevice.Position) {
-        Self.sessionQueue.async { [session, photoOutput, weak self] in
+    /// The session's input becomes the camera at `position` (and the photo output is there). The
+    /// outcome goes to `done`, on the session queue; without one, a problem goes to `onError` on
+    /// the main thread.
+    private func attach(_ position: AVCaptureDevice.Position, then done: ((CameraProblem?) -> Void)? = nil) {
+        Self.sessionQueue.async { [session, photoOutput, torch, weak self] in
+            // The camera that leaves the session goes dark; the one shown after is lit if it can be.
+            Self.light(false, session)
             // Device lookup + input creation negotiate with the camera hardware — the
             // parts that block for hundreds of ms and must stay off the main thread.
-            guard let problem = Self.attach(position, to: session, photoOutput) else { return }
-            DispatchQueue.main.async { self?.onError?(problem) }
+            let problem = Self.attach(position, to: session, photoOutput)
+            if session.isRunning { Self.light(torch, session) }
+            if let done { return done(problem) }
+            if let problem { DispatchQueue.main.async { self?.onError?(problem.message) } }
         }
     }
 
-    /// On the session queue: what went wrong, nil when the camera is attached.
-    private static func attach(_ position: AVCaptureDevice.Position, to session: AVCaptureSession, _ output: AVCapturePhotoOutput) -> String? {
+    /// On the session queue: what went wrong, nil when the camera is attached. A camera the device
+    /// lacks, or one that cannot be opened, leaves the session's input as it was.
+    private static func attach(_ position: AVCaptureDevice.Position, to session: AVCaptureSession, _ output: AVCapturePhotoOutput) -> CameraProblem? {
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
+            return .unavailable("no \(position == .front ? "front" : "back") camera on this device")
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device) else {
+            return .failed("the camera could not be opened")
+        }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.inputs.forEach { session.removeInput($0) }
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
-            return "no \(position == .front ? "front" : "back") camera on this device"
-        }
-        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-            return "the camera could not be opened"
+        let before = session.inputs
+        before.forEach { session.removeInput($0) }
+        guard session.canAddInput(input) else {
+            before.forEach { if session.canAddInput($0) { session.addInput($0) } }
+            return .failed("the camera could not be opened")
         }
         session.addInput(input)
         if !session.outputs.contains(output) {
-            guard session.canAddOutput(output) else { return "the camera cannot take photos" }
+            guard session.canAddOutput(output) else { return .failed("the camera cannot take photos") }
             session.addOutput(output)
         }
         return nil
@@ -175,23 +221,91 @@ final class CameraPreview: UIView {
 
     // MARK: - Public
 
-    /// Switch the camera; before `start()` it only picks the one `start()` attaches.
-    func setFacingMode(_ facingMode: CameraFacingMode) {
-        guard self.facingMode != facingMode else { return }
-        self.facingMode = facingMode
-        guard started, !didShutdown else { return }
-        attach(facingMode.position)
+    /// Switch the camera. `done` hears nil once the camera asked for is the session's (before
+    /// `start()`: once the device is known to have it — `start()` attaches it), else why not, the
+    /// facing back to what it was; on the session queue or this one. Without `done` (the node's
+    /// prop) a problem goes to `onError`.
+    func setFacingMode(_ mode: CameraFacingMode, then done: ((CameraProblem?) -> Void)? = nil) {
+        let before = facingMode
+        guard before != mode else { done?(nil); return }
+        facingMode = mode
+        let settle: (CameraProblem?) -> Void = { [weak self] problem in
+            if let problem {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.facingMode == mode { self.facingMode = before }
+                    if done == nil { self.onError?(problem.message) }
+                }
+            }
+            done?(problem)
+        }
+        guard started, !didShutdown else {
+            let position = mode.position
+            Self.sessionQueue.async {
+                let there = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) != nil
+                settle(there ? nil : .unavailable("no \(position == .front ? "front" : "back") camera on this device"))
+            }
+            return
+        }
+        attach(mode.position, then: settle)
+    }
+
+    /// `setFacingMode` of both surfaces.
+    func setFacingMode<C: CameraCode>(_ mode: CameraFacingMode, _ reply: Reply<Void, C>) {
+        setFacingMode(mode) { problem in
+            switch problem {
+            case nil: reply.resolve()
+            case .unavailable: reply.reject(.unavailable)
+            case .failed: reply.reject(.failed)
+            }
+        }
+    }
+
+    /// Set what the flash does. The lamp follows at once while the session runs; before `start()`,
+    /// off screen and on a camera without the mode it is only kept — for the camera that has it,
+    /// the next time the session runs. A flash for a photo is read by `takePhoto`.
+    func setFlashMode(_ mode: FlashMode) {
+        guard flashMode != mode else { return }
+        let lit = torch
+        flashMode = mode
+        guard torch != lit, started, !didShutdown, window != nil else { return }
+        Self.sessionQueue.async { [session, torch] in
+            if session.isRunning { Self.light(torch, session) }
+        }
+    }
+
+    /// `setFlashMode` of both surfaces: `unavailable` — nothing changed — when the camera shown
+    /// (the one of the facing mode written last) has no such mode. The lookup talks to the
+    /// hardware: on the session queue.
+    func setFlashMode<C: CameraCode>(_ mode: FlashMode, _ reply: Reply<Void, C>) {
+        guard mode != .off, mode != flashMode else {
+            setFlashMode(mode)
+            return reply.resolve()
+        }
+        let position = facingMode.position
+        Self.sessionQueue.async { [weak self] in
+            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            let there = mode == .torch ? device?.hasTorch == true : device?.hasFlash == true
+            guard there else { return reply.reject(.unavailable) }
+            DispatchQueue.main.async {
+                self?.setFlashMode(mode)
+                reply.resolve()
+            }
+        }
     }
 
     /// The current frame, or nil when there is none to give (not started, no camera, stopped).
     /// Completes on a capture queue.
     func takePhoto(completion: @escaping (UIImage?) -> Void) {
+        let flash: AVCaptureDevice.FlashMode = flashMode == .on ? .on : flashMode == .auto ? .auto : .off
         Self.sessionQueue.async { [photoOutput] in
             // A capture without a live video connection raises (an ObjC exception, not catchable).
             guard let connection = photoOutput.connection(with: .video), connection.isEnabled, connection.isActive else {
                 return completion(nil)
             }
             let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            // (a mode the camera attached lacks raises too: asked only where it is supported)
+            if flash != .off, photoOutput.supportedFlashModes.contains(flash) { settings.flashMode = flash }
             photoOutput.capturePhoto(with: settings, delegate: PhotoCapture(completion))
         }
     }

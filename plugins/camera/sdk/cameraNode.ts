@@ -10,16 +10,17 @@
 // (`open` / `close`, `onBack`, `widgets`). camera.ts holds no logic to share: its one job, the
 // permission asked before presenting, is the node half's own here (a node is no destination) — it
 // asks when the preview is about to start and sends `error` when denied. So this wrapper is thin:
-//   - `facingMode` is a LIVE prop (default "back"): a write switches the camera;
-//   - `setFacingMode(mode)` writes the prop too, so the getter answers the camera shown, and
-//     settles once the host has it (the call lands after the write: `nodeCall` keeps its place in
-//     the commit);
+//   - the camera's settings — its facing, its flash — are the contract's (`@sets`): their shape
+//     is the generated element's, the View's too (camera.ts). Here only their defaults are filled
+//     in, so `facingMode` / `flashMode` always answer;
+//   - writing `facingMode` — the node's first API — still switches the camera: deprecated, it is
+//     `setFacingMode` with its rejection sent to `console.error`;
 //   - an `error` without a listener goes to `console.error` (a denied permission is never silent);
 //   - default style `overflow: "hidden"` (the box clips the preview to its corners).
 
 import type { File, HostNodeElement } from "lecodes-sdk/plugin"
 import { UICameraNode as UICameraNodeBase, type UICameraNodeStyle } from "./camera.UICamera.gen"
-import type { CameraFacing } from "./camera"
+import type { CameraFacing, CameraFlashMode, CameraOptions } from "./camera"
 
 export type { UICameraNodeStyle }
 
@@ -31,6 +32,11 @@ export type { UICameraNodeStyle }
  * UIScreen(camera, UIButton(UIText("Shoot")).onClick(async () => show(await camera.takePhoto())))
  * ```
  *
+ * The camera's settings are changed by calls that answer: `await camera.setFacingMode("front")`,
+ * `await camera.setFlashMode("torch")` (the LED lit as a lamp; `"on"` / `"auto"` fire it for a
+ * photo) — each rejects with `"unavailable"` where the device has no such camera or flash;
+ * `camera.facingMode` / `camera.flashMode` read what it is set to.
+ *
  * A box like any element: size it with its styles (a `height`, or `flexGrow` in a column); it
  * measures nothing itself. Its corners follow `borderRadius` (the node clips: `overflow: "hidden"`
  * is its default style). The camera permission is asked when the preview starts (right after the
@@ -39,24 +45,36 @@ export type { UICameraNodeStyle }
  * without the `camera` plugin, a page that is not a secure context) the node is an empty box.
  */
 export interface UICameraNode extends HostNodeElement<UICameraNodeStyle> {
-  /** The camera shown — writing it switches the preview. Default "back". */
+  /** The camera shown. Default "back". Changed by `setFacingMode`; writing it is deprecated — it
+   *  still switches the preview, but nothing answers (a facing the device lacks is `onError`). */
   facingMode: CameraFacing
-  /** The preview could not start or stopped: the permission denied, no camera of that facing, the
-   *  camera taken by another app. With no handler the message goes to `console.error`. */
+  /** What the flash is set to do. Default "off". Changed by `setFlashMode`. */
+  readonly flashMode: CameraFlashMode
+  /** The preview could not start or stopped: the permission denied, the camera taken by another
+   *  app. With no handler the message goes to `console.error`. */
   onError(callback: (error: { message: string }) => void): this
   /** Capture the current frame as an image `File` (a JPEG); rejects with "failed" when the camera
    *  has no frame to give (not started yet, the permission denied). */
   takePhoto(): Promise<File>
-  /** Switch between the front and the back camera — the same as writing `facingMode`; settles
-   *  once the host has it. */
+  /** Switch between the front and the back camera. Resolves once the camera asked for is the one
+   *  shown; rejects — the camera shown stays, `facingMode` too — with `"unavailable"` when the
+   *  device has no camera of that facing, `"failed"` when it could not be opened. */
   setFacingMode(facingMode: CameraFacing): Promise<void>
+  /** Set what the flash — the LED beside the camera — does: `"on"` fires it for every photo,
+   *  `"auto"` for a photo of a dark scene, `"torch"` keeps it lit as a lamp under the preview
+   *  (and through a photo), `"off"` nothing. Rejects with `"unavailable"`, and nothing changes,
+   *  when the camera shown has no such mode: no LED, the front camera's lamp, on the web any
+   *  flash for a photo — so a flash button can hide itself. A mode a camera took is kept across
+   *  `setFacingMode`: quiet on a camera without it, back with the one that has it. The lamp goes
+   *  dark while the node is off screen. */
+  setFlashMode(mode: CameraFlashMode): Promise<void>
 }
 
 class CameraNodeElement extends UICameraNodeBase {
   private _errorHeard = false
 
-  constructor(options: { facingMode?: CameraFacing } = {}) {
-    super({ facingMode: options.facingMode ?? "back" })
+  constructor(options: CameraOptions = {}) {
+    super({ facingMode: options.facingMode ?? "back", flashMode: options.flashMode ?? "off" })
     this._on("error", (error: { message: string }) => {
       if (!this._errorHeard) console.error(`UICameraNode: ${error.message}`)
     })
@@ -68,24 +86,27 @@ class CameraNodeElement extends UICameraNodeBase {
     return super.onError(callback)
   }
 
-  override setFacingMode(mode: CameraFacing): Promise<void> {
-    this.facingMode = mode
-    return super.setFacingMode(mode)
+  // Deprecated: the node's first API wrote the prop. (An accessor is overridden as a pair.)
+  override get facingMode(): CameraFacing | undefined { return super.facingMode }
+  override set facingMode(mode: CameraFacing | undefined) {
+    this.setFacingMode(mode ?? "back").catch((e: unknown) => {
+      console.error(`UICameraNode: ${e instanceof Error ? e.message : String(e)}`)
+    })
   }
 }
 
 /**
- * Create a camera preview node — see {@link UICameraNode}. Default: the back camera; default style
+ * Create a camera preview node — see {@link UICameraNode}. Default: the back camera, the flash off; default style
  * `overflow: "hidden"`.
  */
 // PURE IIFE so an app that never builds a camera node tree-shakes it away.
 export const UICameraNode: {
-  (options?: { facingMode?: CameraFacing }): UICameraNode
+  (options?: CameraOptions): UICameraNode
   /** Does this host draw the camera node (iOS, Android and Web Lite with the `camera` plugin)? Read
    *  at run time, on every access. */
   readonly supported: boolean
 } = /*#__PURE__*/ (() => {
-  const factory = (options: { facingMode?: CameraFacing } = {}): UICameraNode =>
+  const factory = (options: CameraOptions = {}): UICameraNode =>
     new CameraNodeElement(options) as unknown as UICameraNode
   Object.defineProperty(factory, "supported", { get: (): boolean => UICameraNodeBase.supported })
   return factory as any

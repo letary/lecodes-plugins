@@ -6,7 +6,7 @@
 //   - the VIEW "camera" (CameraViewInstance): the fullscreen preview the app pushes or opens; its
 //     params are read once, at creation, and its view is the preview itself;
 //   - the HOST NODE "camera" (CameraNodeInstance): the preview as a box of a screen's layout, laid
-//     out and painted by the core's holder (UINodeHost); its prop `facingMode` is LIVE.
+//     out and painted by the core's holder (UINodeHost); its props `facingMode` and `flashMode` are LIVE.
 //  WHEN and WITH WHAT to show either is app (TS) code. The channels are the contract's
 //  (../contract.d.ts): CameraViewPlugin.gen.kt is generated from it (one file for both surfaces).
 //
@@ -44,6 +44,14 @@ object LeCodesCameraPlugin {
     }
 }
 
+/** A setting's call of both surfaces, settled by what the preview answered (CameraPreview's
+ *  UNAVAILABLE / FAILED, null when the camera has it). */
+private fun <C : PluginCode> Reply<Unit, C>.settle(problem: String?, unavailable: C, failed: C) = when (problem) {
+    null -> resolve()
+    CameraPreview.UNAVAILABLE -> reject(unavailable)
+    else -> reject(failed)
+}
+
 /** `takePhoto` of both surfaces: the frame as a JPEG File, [failed] without one. */
 private fun <C : PluginCode> CameraPreview.takePhoto(reply: Reply<PluginFile, C>, failed: C) {
     takePhoto { bytes ->
@@ -56,7 +64,7 @@ private fun <C : PluginCode> CameraPreview.takePhoto(reply: Reply<PluginFile, C>
 
 /** The view "camera": a CameraPreview started at once, on the camera of the View's params. */
 internal class CameraViewInstance(context: Context, params: CameraParams, events: CameraViewEvents) : CameraViewPlugin {
-    private val preview = CameraPreview(context, params.facingMode.mode()).also {
+    private val preview = CameraPreview(context, params.facingMode.mode(), params.flashMode ?: FlashMode.OFF).also {
         it.onError = { message -> events.error(message) }
         it.start()
     }
@@ -65,10 +73,11 @@ internal class CameraViewInstance(context: Context, params: CameraParams, events
 
     override fun takePhoto(reply: Reply<PluginFile, CameraViewCode>) = preview.takePhoto(reply, CameraViewCode.FAILED)
 
-    override fun setFacingMode(mode: Facing, reply: Reply<Unit, CameraViewCode>) {
-        preview.cameraSetFacingMode(mode.mode())
-        reply.resolve()
-    }
+    override fun setFacingMode(mode: Facing, reply: Reply<Unit, CameraViewCode>) =
+        preview.cameraSetFacingMode(mode.mode()) { reply.settle(it, CameraViewCode.UNAVAILABLE, CameraViewCode.FAILED) }
+
+    override fun setFlashMode(mode: FlashMode, reply: Reply<Unit, CameraViewCode>) =
+        reply.settle(preview.cameraSetFlashMode(mode, strict = true), CameraViewCode.UNAVAILABLE, CameraViewCode.FAILED)
 
     override fun destroy() = preview.shutdown()
 }
@@ -100,15 +109,19 @@ internal class CameraNodeInstance(
         }
     }
 
-    /** A write switches the camera (before the start: picks the one it opens). */
+    // The props are what the camera starts with (and what the wrapper writes after a call went
+    // through — the camera has it already, nothing happens); a later write still acts, unanswered.
     override fun setFacingMode(value: Facing?) = preview.cameraSetFacingMode(value.mode())
+
+    override fun setFlashMode(value: FlashMode?) { preview.cameraSetFlashMode(value ?: FlashMode.OFF) }
 
     override fun takePhoto(reply: Reply<PluginFile, UICameraNodeCode>) = preview.takePhoto(reply, UICameraNodeCode.FAILED)
 
-    override fun setFacingMode(mode: Facing, reply: Reply<Unit, UICameraNodeCode>) {
-        preview.cameraSetFacingMode(mode.mode())
-        reply.resolve()
-    }
+    override fun setFacingMode(mode: Facing, reply: Reply<Unit, UICameraNodeCode>) =
+        preview.cameraSetFacingMode(mode.mode()) { reply.settle(it, UICameraNodeCode.UNAVAILABLE, UICameraNodeCode.FAILED) }
+
+    override fun setFlashMode(mode: FlashMode, reply: Reply<Unit, UICameraNodeCode>) =
+        reply.settle(preview.cameraSetFlashMode(mode, strict = true), UICameraNodeCode.UNAVAILABLE, UICameraNodeCode.FAILED)
 
     /** The node released: the camera closes for good. */
     override fun destroy() {

@@ -4,8 +4,11 @@
 //  The ONE camera preview behind both surfaces of the plugin (contract.d.ts), the Kotlin twin of
 //  CameraPreview.swift: the fullscreen view "camera" (CameraViewInstance) and the host node "camera"
 //  (CameraNodeInstance, a box of a screen's layout — LeCodesCameraPlugin.kt) each wrap one: a
-//  Camera2 SurfaceView with an aspect-fill layout override, JPEG still capture, and facing-mode
-//  switching. The surfaces differ only in WHEN it starts (LeCodesCameraPlugin.kt says why):
+//  Camera2 SurfaceView with an aspect-fill layout override, JPEG still capture, facing-mode
+//  switching, and the flash (the contract's `flashMode`): fired for a photo — the camera's auto
+//  exposure owns it ("on" / "auto"), metered by a pre-flash before the shot — or lit as a lamp
+//  ("torch": FLASH_MODE_TORCH of the preview's own request; CameraManager.setTorchMode, the `torch`
+//  plugin's way, is refused under an open camera). The surfaces differ only in WHEN it starts (LeCodesCameraPlugin.kt says why):
 //  `start()` once, and from then on the camera is open while the surface exists. The permission is
 //  granted before `start()` (the View's by the SDK's prepare path, the node's by its instance).
 //
@@ -20,13 +23,18 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 enum class CameraFacingMode { FRONT, BACK }
@@ -36,7 +44,9 @@ internal fun Facing?.mode() = if (this == Facing.FRONT) CameraFacingMode.FRONT e
 @SuppressLint("ViewConstructor")
 class CameraPreview(
     context: Context,
-    private var facingMode: CameraFacingMode = CameraFacingMode.BACK
+    private var facingMode: CameraFacingMode = CameraFacingMode.BACK,
+    /** What the flash is set to do: it does, wherever the camera shown has one. */
+    private var flashMode: FlashMode = FlashMode.OFF
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     /** The preview could not start or stopped, as the app reads it (the contract's `error`). Main thread. */
@@ -59,6 +69,10 @@ class CameraPreview(
 
     private var currentSurface: Surface? = null
     private var photoCallback: ((ByteArray?) -> Unit)? = null
+
+    /** A switch of the camera in flight: settled with null when the new camera's preview runs, with
+     *  [FAILED] when it could not be opened (set on the main thread, settled on the camera's). */
+    private val switching = AtomicReference<((String?) -> Unit)?>(null)
 
     // endregion
 
@@ -132,21 +146,57 @@ class CameraPreview(
         didShutdown = true
         onError = null
         close()
+        settleSwitch(FAILED)
     }
 
-    /** Switch the camera; before [start] it only picks the one [start] opens. */
-    fun cameraSetFacingMode(mode: CameraFacingMode) {
-        if (facingMode == mode) return
+    /** Switch the camera. [done] hears null once the camera asked for is the one shown (at once
+     *  before [start], which opens it, and while there is no surface to show it on), [UNAVAILABLE]
+     *  — nothing changed — when the device has no camera of that facing, [FAILED] when it could not
+     *  be opened; on the camera's thread or this one. */
+    fun cameraSetFacingMode(mode: CameraFacingMode, done: (String?) -> Unit) {
+        if (facingMode == mode) return done(null)
+        val there = try { getCameraId(mode) != null } catch (e: Exception) { false }
+        if (!there) return done(UNAVAILABLE)
         facingMode = mode
-        if (!started || didShutdown) return
-        val surface = currentSurface ?: return
+        val surface = currentSurface
+        if (!started || didShutdown || surface == null) return done(null)
+        settleSwitch(FAILED)   // a switch before this one, still in flight, gives way
+        switching.set(done)
         closeCamera()
         openCamera(surface)
+    }
+
+    /** The node's prop: the same switch, a facing the device lacks said to [onError]. */
+    fun cameraSetFacingMode(mode: CameraFacingMode) = cameraSetFacingMode(mode) { problem ->
+        if (problem == UNAVAILABLE) main.post {
+            if (!didShutdown) onError?.invoke("no ${if (mode == CameraFacingMode.FRONT) "front" else "back"} camera on this device")
+        }
+    }
+
+    /** Set what the flash does: null, or [UNAVAILABLE] — nothing changed — when [strict] and the
+     *  camera shown has no flash. Not strict (what a camera starts with), and before [start], the
+     *  mode is kept for the camera that has one. */
+    fun cameraSetFlashMode(mode: FlashMode, strict: Boolean = false): String? {
+        if (flashMode == mode) return null
+        if (strict && mode != FlashMode.OFF) {
+            val there = try { getCameraId(facingMode)?.let { hasFlash(it) } == true } catch (e: Exception) { false }
+            if (!there) return UNAVAILABLE
+        }
+        flashMode = mode
+        val surface = currentSurface ?: return null
+        val session = captureSession ?: return null
+        try {
+            session.setRepeatingRequest(previewRequest(surface) ?: return null, null, backgroundHandler)
+        } catch (e: Exception) {
+            // The session is closing (a switch, the surface gone): the next preview reads the mode.
+        }
+        return null
     }
 
     fun takePhoto(callback: (ByteArray?) -> Unit) {
         val session = captureSession ?: run { callback(null); return }
         val reader = imageReader ?: run { callback(null); return }
+        val device = cameraDevice ?: run { callback(null); return }
 
         photoCallback = callback
 
@@ -164,18 +214,28 @@ class CameraPreview(
             }
         }, backgroundHandler)
 
-        try {
-            val captureRequest = cameraDevice!!
-                .createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(reader.surface)
-                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation())
-                }.build()
-            session.capture(captureRequest, null, backgroundHandler)
-        } catch (e: Exception) {
-            photoCallback = null
-            callback(null)
+        val orientation = getJpegOrientation()   // (reads the display: here, not on the camera's thread)
+        val shoot: () -> Unit = {
+            try {
+                val captureRequest = device
+                    .createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.JPEG_ORIENTATION, orientation)
+                        // The flash fires here ("on" / "auto"); a lit torch stays lit through the frame.
+                        flash(device.id)
+                    }.build()
+                session.capture(captureRequest, null, backgroundHandler)
+            } catch (e: Exception) {
+                photoCallback = null
+                callback(null)
+            }
         }
+
+        val surface = currentSurface
+        val fires = (flashMode == FlashMode.ON || flashMode == FlashMode.AUTO) && surface != null &&
+            try { hasFlash(device.id) } catch (e: Exception) { false }
+        if (fires && surface != null) meter(session, device, surface, shoot) else shoot()
     }
 
     // endregion
@@ -219,19 +279,24 @@ class CameraPreview(
         }
     }
 
-    /** A problem to [onError], on the main thread (the camera's callbacks run on its own). */
+    /** The camera could not be opened, or its preview stopped: to the switch that was waiting for
+     *  it — the call that asked rejects — else to [onError], on the main thread (the camera's
+     *  callbacks run on its own). */
     private fun report(message: String) {
+        if (settleSwitch(FAILED)) return
         main.post { if (!didShutdown) onError?.invoke(message) }
+    }
+
+    /** Settle the switch in flight, if one is: whether one was. */
+    private fun settleSwitch(problem: String?): Boolean {
+        val done = switching.getAndSet(null) ?: return false
+        done(problem)
+        return true
     }
 
     private fun startPreview(previewSurface: Surface) {
         val device = cameraDevice ?: return
         val reader = imageReader ?: return
-
-        val previewRequest = device
-            .createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
-            }.build()
 
         @Suppress("DEPRECATION")
         device.createCaptureSession(
@@ -239,12 +304,77 @@ class CameraPreview(
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     captureSession = session
-                    session.setRepeatingRequest(previewRequest, null, backgroundHandler)
+                    // Built here, not before the session: a flash mode written meanwhile is in it.
+                    try {
+                        session.setRepeatingRequest(previewRequest(previewSurface) ?: return, null, backgroundHandler)
+                        settleSwitch(null)   // the camera asked for is the one shown
+                    } catch (e: Exception) {
+                        report("the camera preview could not start")
+                    }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) { report("the camera preview could not start") }
             },
             backgroundHandler
         )
+    }
+
+    /** The preview's repeating request, the flash mode in it; null without a camera open. */
+    private fun previewRequest(previewSurface: Surface): CaptureRequest? {
+        val device = cameraDevice ?: return null
+        return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(previewSurface)
+            flash(device.id)
+        }.build()
+    }
+
+    /** The flash mode in a request of the camera [cameraId] — nothing on a camera without a flash.
+     *  The lamp is the request's own; a flash for a photo is the auto exposure's, which fires it
+     *  in a still capture and nowhere else (so the preview's request carries the same mode: the
+     *  metering before the shot runs under it). */
+    private fun CaptureRequest.Builder.flash(cameraId: String) {
+        if (!hasFlash(cameraId)) return
+        when (flashMode) {
+            FlashMode.TORCH -> set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+            FlashMode.ON -> set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+            FlashMode.AUTO -> set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+            FlashMode.OFF -> {}
+        }
+    }
+
+    /** The flash's metering before a photo it may fire in (the AE precapture sequence): the
+     *  pre-flash comes, the exposure settles under it, then [shoot] runs — on the camera's thread.
+     *  A camera that reports no exposure state, or never enters the sequence, is not waited for. */
+    private fun meter(session: CameraCaptureSession, device: CameraDevice, surface: Surface, shoot: () -> Unit) {
+        val began = SystemClock.elapsedRealtime()
+        val done = AtomicBoolean(false)
+        var metering = false   // the pre-flash was seen (read and written on the camera's thread)
+        val watch = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                if (done.get()) return
+                val state = result.get(CaptureResult.CONTROL_AE_STATE)
+                val waited = SystemClock.elapsedRealtime() - began
+                if (state == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) metering = true
+                val settled = state == null ||
+                    (metering && state != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) ||
+                    (!metering && waited > 1000) || waited > 3000
+                if (!settled || !done.compareAndSet(false, true)) return
+                // (the watch goes: the preview's request again, without a callback)
+                try { previewRequest(surface)?.let { s.setRepeatingRequest(it, null, backgroundHandler) } } catch (e: Exception) {}
+                shoot()
+            }
+        }
+        try {
+            val trigger = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                flash(device.id)
+                set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            }.build()
+            val preview = previewRequest(surface) ?: throw IllegalStateException("no camera")
+            session.setRepeatingRequest(preview, watch, backgroundHandler)
+            session.capture(trigger, null, backgroundHandler)
+        } catch (e: Exception) {
+            if (done.compareAndSet(false, true)) shoot()
+        }
     }
 
     private fun closeCamera() {
@@ -267,6 +397,9 @@ class CameraPreview(
                 .get(CameraCharacteristics.LENS_FACING) == facing
         }
     }
+
+    private fun hasFlash(cameraId: String): Boolean =
+        cameraManager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
     @Suppress("DEPRECATION")
     private fun getDisplayRotationDegrees(): Int {
@@ -316,7 +449,12 @@ class CameraPreview(
 
     // endregion
 
-    private companion object {
-        val main by lazy { Handler(Looper.getMainLooper()) }
+    companion object {
+        /** What a setting's call answers instead of null: the camera has no such thing (nothing
+         *  changed); it could not be opened. The contract's codes. */
+        const val UNAVAILABLE = "unavailable"
+        const val FAILED = "failed"
+
+        private val main by lazy { Handler(Looper.getMainLooper()) }
     }
 }

@@ -5,7 +5,7 @@
 //   - the VIEW "camera" (CameraViewInstance): the fullscreen preview the app pushes or opens; its
 //     params are read once, at creation, and its view is the preview itself;
 //   - the HOST NODE "camera" (CameraNodeInstance): the preview as a box of a screen's layout, laid
-//     out and painted by the core's holder (UINodeHost); its prop `facingMode` is LIVE.
+//     out and painted by the core's holder (UINodeHost); its props `facingMode` and `flashMode` are LIVE.
 //  WHEN and WITH WHAT to show either is the app's code; the calls, their arguments, the File a photo
 //  crosses as and the events are CameraViewPlugin.gen.swift, generated from contract.d.ts (one file
 //  for both surfaces: the contract's types once, the View's channel, the node's glue).
@@ -45,7 +45,7 @@ final class CameraViewInstance: CameraViewPlugin {
     var view: UIView { preview }
 
     init(_ params: CameraParams, _ events: CameraViewEvents) {
-        preview = CameraPreview(facingMode: params.facingMode.mode)
+        preview = CameraPreview(facingMode: params.facingMode.mode, flashMode: params.flashMode ?? .off)
         preview.onError = { message in events.error(message: message) }
         preview.start()
     }
@@ -53,9 +53,10 @@ final class CameraViewInstance: CameraViewPlugin {
     func takePhoto(_ reply: Reply<PluginFile, CameraViewCode>) { preview.takePhoto(reply) }
 
     func setFacingMode(_ mode: Facing, _ reply: Reply<Void, CameraViewCode>) {
-        preview.setFacingMode(Optional(mode).mode)
-        reply.resolve()
+        preview.setFacingMode(Optional(mode).mode, reply)
     }
+
+    func setFlashMode(_ mode: FlashMode, _ reply: Reply<Void, CameraViewCode>) { preview.setFlashMode(mode, reply) }
 
     /// The world swap drops this instance on the MAIN thread — hand the capture session to its
     /// serial queue first, so the session never deallocates on main mid-stop (the freeze of the QR
@@ -90,15 +91,20 @@ final class CameraNodeInstance: UICameraNodeInstance {
         }
     }
 
-    /// A write switches the camera (before the start: picks the one it attaches).
+    // The props are what the camera starts with (and what the wrapper writes after a call went
+    // through — the camera has it already, nothing happens); a later write still acts, unanswered.
     func set(facingMode: Facing?) { preview.setFacingMode(facingMode.mode) }
+
+    /// A write sets the flash (before the start: the session starts with it).
+    func set(flashMode: FlashMode?) { preview.setFlashMode(flashMode ?? .off) }
 
     func takePhoto(_ reply: Reply<PluginFile, UICameraNodeCode>) { preview.takePhoto(reply) }
 
     func setFacingMode(_ mode: Facing, _ reply: Reply<Void, UICameraNodeCode>) {
-        preview.setFacingMode(Optional(mode).mode)
-        reply.resolve()
+        preview.setFacingMode(Optional(mode).mode, reply)
     }
+
+    func setFlashMode(_ mode: FlashMode, _ reply: Reply<Void, UICameraNodeCode>) { preview.setFlashMode(mode, reply) }
 
     /// The node released: the session stops and goes, on its queue (CameraViewInstance.destroy).
     func destroy() {
