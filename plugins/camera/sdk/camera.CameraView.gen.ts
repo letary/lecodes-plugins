@@ -54,21 +54,21 @@ export class CameraViewBase extends ViewChannel<CameraEvents> {
   takePhoto(): Promise<File> { return takePhoto(this) }
   /** Default "back".
    *  Changed by `setFacingMode`. */
-  get facingMode(): Facing | undefined { return this.params.facingMode }
+  get facingMode(): Facing | undefined { return this._setting("facingMode") }
   /** Switch the camera. Settles when the camera asked for is the one shown (before the preview
    *  starts: the one it will start on). `unavailable`: the device has no camera of that facing —
    *  nothing changed, the camera shown stays. `failed`: it could not be opened.
    *  Rejects with "unavailable" / "failed".
-   *  Sets `facingMode`: asked of the host while the view is presented, and kept — the view opens with it the next time. */
+   *  Sets `facingMode`: before the view is first presented, what it opens with. */
   setFacingMode(mode: Facing): Promise<void> { return this._set("setFacingMode", "facingMode", mode) }
   /** Default "off".
    *  Changed by `setFlashMode`. */
-  get flashMode(): FlashMode | undefined { return this.params.flashMode }
+  get flashMode(): FlashMode | undefined { return this._setting("flashMode") }
   /** Set what the flash does. `unavailable`: the camera shown has no such mode (no LED; a front
    *  camera has no lamp; the web fires nothing for a photo) — nothing changed. A mode a camera took
    *  is kept across a switch: quiet on a camera without it, back with the one that has it.
    *  Contract version 2: an older half rejects the call — ask `supports("setFlashMode")`.
    *  Rejects with "unavailable".
-   *  Sets `flashMode`: asked of the host while the view is presented, and kept — the view opens with it the next time. */
+   *  Sets `flashMode`: before the view is first presented, what it opens with. */
   setFlashMode(mode: FlashMode): Promise<void> { return this._set("setFlashMode", "flashMode", mode, 2) }
 }

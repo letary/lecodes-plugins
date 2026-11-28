@@ -9,14 +9,15 @@
 // (`open` / `close`, `onBack`, `widgets`) and minus the `exit` event (`window.close()` closes nothing
 // in a layout; the embedded `Browser.open` still hears it, on the element). browser.ts holds no
 // logic the two share — WebView is its generated class as is — so this wrapper is thin:
-//   - `url`, `stops`, `externalLinks` are LIVE props: a `url` write loads it, the other two apply to
-//     the next navigation;
+//   - `url`, `externalLinks` are LIVE props: a `url` write loads it, an `externalLinks` write
+//     applies to the next navigation;
 //   - `bridge`, `userAgent`, `ephemeral` make the platform's web view: read at the node's first
 //     commit (the half makes the page then), so they are options of the factory and read-only here
 //     (a write that reaches the host later is ignored there, with a log line);
-//   - `setStops(stops)` writes the prop too, so the getter answers the stops in force, and settles
-//     once the host has them (the call lands after the write: `nodeCall` keeps its place in the
-//     commit);
+//   - `stops` is a setting of the contract (`@sets`): what the node starts with, changed by
+//     `setStops(stops)` — the generated element asks the host, then writes the prop, so the getter
+//     answers the stops in force. Writing `stops` — the node's first API — still replaces the list:
+//     deprecated, it is `setStops` with a rejection sent to `console.error`;
 //   - default style `overflow: "hidden"` (the box clips the page to its corners).
 
 import type { HostNodeElement, Json } from "lecodes-sdk/plugin"
@@ -46,7 +47,8 @@ export interface UIWebViewNode extends HostNodeElement<UIWebViewNodeStyle> {
    *  loads nothing). Reads what was written last: the page's own navigations are `onNavigate`. */
   url: string | undefined
   /** URL prefixes that END a flow: a main-frame navigation to one is cancelled and reported as
-   *  `onStop`, the page is not loaded. Writing it replaces the list. */
+   *  `onStop`, the page is not loaded. Changed by `setStops`; writing it is deprecated — it still
+   *  replaces the list, but nothing answers. */
   stops: string[] | undefined
   /** A navigation to a non-web URL (tel:, mailto:, intent:, a bank's app): "open" hands it to the
    *  system (the default), "block" drops it. */
@@ -76,8 +78,7 @@ export interface UIWebViewNode extends HostNodeElement<UIWebViewNodeStyle> {
   load(url: string, headers?: { [name: string]: string }): Promise<void>
   /** Show `html` as the page; relative URLs in it resolve against `baseUrl`. */
   loadHtml(html: string, baseUrl?: string): Promise<void>
-  /** Replace the URL prefixes that end a navigation — the same as writing `stops`; settles once
-   *  the host has them. */
+  /** Replace the URL prefixes that end a navigation; settles once the host has them. */
   setStops(stops: string[]): Promise<void>
   reload(): Promise<void>
   /** Stop the current load. */
@@ -102,9 +103,12 @@ export class WebViewNodeElement extends UIWebViewNodeBase {
     this.style({ overflow: "hidden" })
   }
 
-  override setStops(stops: string[]): Promise<void> {
-    this.stops = stops
-    return super.setStops(stops)
+  // Deprecated: the node's first API wrote the prop. (An accessor is overridden as a pair.)
+  override get stops(): string[] | undefined { return super.stops }
+  override set stops(stops: string[] | undefined) {
+    this.setStops(stops ?? []).catch((e: unknown) => {
+      console.error(`UIWebViewNode: ${e instanceof Error ? e.message : String(e)}`)
+    })
   }
 }
 

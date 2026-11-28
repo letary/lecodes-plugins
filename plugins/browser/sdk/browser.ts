@@ -67,7 +67,11 @@ export interface WebView extends NativeView {
   load(url: string, headers?: { [name: string]: string }): Promise<void>
   /** Show `html` as the page; relative URLs in it resolve against `baseUrl`. */
   loadHtml(html: string, baseUrl?: string): Promise<void>
-  /** Replace the URL prefixes that end a navigation with the `stop` event. */
+  /** The URL prefixes that end a navigation with the `stop` event: the view's `stops` param, then
+   *  what `setStops` put there. */
+  readonly stops: string[] | undefined
+  /** Replace the URL prefixes that end a navigation with the `stop` event. Before the view is
+   *  first presented it sets the list the page starts with. */
   setStops(stops: string[]): Promise<void>
   reload(): Promise<void>
   /** Stop the current load. */

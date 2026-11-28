@@ -40,7 +40,7 @@ export class UIWebViewNode extends HostNodeElement<UIWebViewNodeStyle> {
     super()
     this._prop("kind", NAME)
     if (props.url !== undefined) this.url = props.url
-    if (props.stops !== undefined) this.stops = props.stops
+    if (props.stops !== undefined) { this._values.stops = props.stops; this._prop("stops", props.stops == null ? null : JSON.stringify(props.stops)) }
     if (props.bridge !== undefined) this.bridge = props.bridge
     if (props.externalLinks !== undefined) this.externalLinks = props.externalLinks
     if (props.userAgent !== undefined) this.userAgent = props.userAgent
@@ -52,9 +52,9 @@ export class UIWebViewNode extends HostNodeElement<UIWebViewNodeStyle> {
   set url(value: string | undefined) { this._values.url = value; this._prop("url", value ?? null) }
 
   /** Main-frame URLs that END a flow: a navigation whose URL starts with one is NOT loaded, the
-   *  node emits `stop` instead. */
+   *  node emits `stop` instead.
+   *  Changed by `setStops`. */
   get stops(): string[] | undefined { return this._values.stops }
-  set stops(value: string[] | undefined) { this._values.stops = value; this._prop("stops", value == null ? null : JSON.stringify(value)) }
 
   /** Install `window.lecodes.postMessage(data)` for the page (the `message` event) and let
    *  `postMessage` reach it (`window.lecodes.onMessage`). Default false — a user script disables
@@ -101,8 +101,9 @@ export class UIWebViewNode extends HostNodeElement<UIWebViewNodeStyle> {
   /** Show `html` as the page; relative URLs in it resolve against `baseUrl`. */
   loadHtml(html: string, baseUrl?: string): Promise<void> { return this._call("loadHtml", [html, baseUrl]) }
 
-  /** Replace the stop list (see WebViewParams.stops). */
-  setStops(stops: string[]): Promise<void> { return this._call("setStops", [stops]) }
+  /** Replace the stop list (see WebViewParams.stops).
+   *  Sets `stops`: the prop follows once the host has it. */
+  setStops(stops: string[]): Promise<void> { return this._call("setStops", [stops]).then(() => { this._values.stops = stops; this._prop("stops", stops == null ? null : JSON.stringify(stops)) }) }
 
   reload(): Promise<void> { return this._call("reload", []) }
 

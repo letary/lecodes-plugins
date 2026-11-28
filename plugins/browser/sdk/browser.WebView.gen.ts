@@ -75,8 +75,13 @@ export class WebViewBase extends ViewChannel<WebViewEvents> {
   load(url: string, headers?: { [key: string]: string }): Promise<void> { return load(this, url, headers) }
   /** Show `html` as the page; relative URLs in it resolve against `baseUrl`. */
   loadHtml(html: string, baseUrl?: string): Promise<void> { return loadHtml(this, html, baseUrl) }
-  /** Replace the stop list (see WebViewParams.stops). */
-  setStops(stops: string[]): Promise<void> { return setStops(this, stops) }
+  /** Main-frame URLs that END a flow: a navigation whose URL starts with one is NOT loaded, the
+   *  view emits `stop` instead.
+   *  Changed by `setStops`. */
+  get stops(): string[] | undefined { return this._setting("stops") }
+  /** Replace the stop list (see WebViewParams.stops).
+   *  Sets `stops`: before the view is first presented, what it opens with. */
+  setStops(stops: string[]): Promise<void> { return this._set("setStops", "stops", stops) }
   reload(): Promise<void> { return reload(this) }
   /** Stop the current load. */
   stopLoading(): Promise<void> { return stopLoading(this) }

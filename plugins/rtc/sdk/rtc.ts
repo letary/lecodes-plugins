@@ -636,6 +636,9 @@ export interface RTCVideoView extends NativeView {
   off<K extends keyof RtcVideoEvents & string>(event: K, callback: Listener<RtcVideoEvents, K>): this
 }
 
+// `track`, `objectFit` and `mirror` are written like the node's props. The host makes the view's
+// picture when it is first presented, so a write before that has nothing to call: it goes through
+// the channel's setting (`_set`) — the creation param until the picture is made, the call after.
 class RTCVideoViewElement extends RtcVideoBase {
   private _track: RtcTrack | null
   private _objectFit: ObjectFit
@@ -651,19 +654,19 @@ class RTCVideoViewElement extends RtcVideoBase {
   set track(track: RtcTrack | null) {
     if (this._track === track) return
     this._track = track
-    quiet(this.setTrack(track ? track.id : null))
+    quiet(this._set("setTrack", "trackId", track ? track.id : null))
   }
   get objectFit(): ObjectFit { return this._objectFit }
   set objectFit(fit: ObjectFit) {
     if (this._objectFit === fit) return
     this._objectFit = fit
-    quiet(this.setObjectFit(fit))
+    quiet(this._set("setObjectFit", "objectFit", fit))
   }
   get mirror(): boolean { return this._mirror }
   set mirror(mirror: boolean) {
     if (this._mirror === mirror) return
     this._mirror = mirror
-    quiet(this.setMirror(mirror))
+    quiet(this._set("setMirror", "mirror", mirror))
   }
 }
 

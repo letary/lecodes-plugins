@@ -93,7 +93,8 @@ export interface WebViewMethods {
   load(url: string, headers?: { [name: string]: string }): Promise<void>
   /** Show `html` as the page; relative URLs in it resolve against `baseUrl`. */
   loadHtml(html: string, baseUrl?: string): Promise<void>
-  /** Replace the stop list (see WebViewParams.stops). */
+  /** Replace the stop list (see WebViewParams.stops).
+   *  @sets stops */
   setStops(stops: string[]): Promise<void>
   reload(): Promise<void>
   /** Stop the current load. */
@@ -110,9 +111,10 @@ export interface WebViewMethods {
   clearData(): Promise<void>
 }
 
-/** The node's props: the View's params. `url`, `stops` and `externalLinks` are LIVE — a `url` write
- *  loads it (the props one commit writes land together: one load), a `stops` write is `setStops`,
- *  an `externalLinks` write applies to the next link. `bridge`, `userAgent` and `ephemeral` make the
+/** The node's props: the View's params. `url` and `externalLinks` are LIVE — a `url` write
+ *  loads it (the props one commit writes land together: one load), an `externalLinks` write applies
+ *  to the next link. `stops` is a setting: what the node starts with, changed by `setStops` (the
+ *  wrapper writes the prop after the call — the list the half has already). `bridge`, `userAgent` and `ephemeral` make the
  *  platform's web view (WKWebView's configuration): read at the node's first commit, the view made
  *  then — a later write of one is ignored, with a warning in the host's log. */
 export interface WebViewProps {

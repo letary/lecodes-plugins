@@ -10,8 +10,8 @@
 // The camera's settings — its facing, its flash — are the contract's (`@sets`), so their shape is
 // the generated base's, the node's too: a constructor option to start with, a read-only property
 // (`facingMode`, `flashMode`), a call that changes it and rejects where it is asked
-// (`setFacingMode`, `setFlashMode`), kept across the view's presentations. Here only their
-// defaults are filled in, so the properties always answer.
+// (`setFacingMode`, `setFlashMode`) — before the view is first presented, what it opens with.
+// Here only their defaults are filled in, so the properties always answer.
 
 import { prepareCamera, type File, type NativeView, type PresentOptions } from "lecodes-sdk/plugin"
 import { CameraViewBase, NAME } from "./camera.CameraView.gen"
@@ -37,15 +37,15 @@ export interface CameraView extends NativeView {
   open(options?: PresentOptions): Promise<void>
   /** Capture a still frame as an image `File` (host-encoded). */
   takePhoto(): Promise<File>
-  /** The camera shown — the one the view opens on while it is not on screen. Changed by
+  /** The camera shown — before the view is first presented, the one it opens on. Changed by
    *  `setFacingMode`. */
   readonly facingMode: CameraFacing
   /** What the flash is set to do. Changed by `setFlashMode`. */
   readonly flashMode: CameraFlashMode
   /** Switch between the front and the back camera. Resolves once the camera asked for is the one
    *  shown; rejects — the camera shown stays, `facingMode` too — with `"unavailable"` when the
-   *  device has no camera of that facing, `"failed"` when it could not be opened. The view keeps
-   *  the facing: popped and pushed again, it opens on it. */
+   *  device has no camera of that facing, `"failed"` when it could not be opened. Before the view
+   *  is first presented it sets the camera it opens on. */
   setFacingMode(facingMode: CameraFacing): Promise<void>
   /** Set what the flash — the LED beside the camera — does: `"on"` fires it for every photo,
    *  `"auto"` for a photo of a dark scene, `"torch"` keeps it lit as a lamp under the preview

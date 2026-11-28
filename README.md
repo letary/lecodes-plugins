@@ -91,8 +91,9 @@ export interface CameraView extends View<"camera", CameraParams, CameraEvents> {
   View's) or the prop (a host node's) is what the channel starts with; the call takes the new
   value alone, settles when the host has it and rejects where it is asked. The generated wrapper
   gives every setting one shape on both surfaces: a read-only property (`camera.facingMode`) that
-  follows a call that went through, and the call as the only way to change it. A View keeps the
-  value across its presentations (the next instance is made with it); a node writes its prop
+  follows a call that went through, and the call as the only way to change it. A View's call
+  asks its instance once the host has made it (the hosts keep it across dismissals) and replaces
+  the creation param before the first presentation; a node writes its prop
   after the call, so the half sees a prop it already has — compare and do nothing. A prop without
   such a call stays a live prop, written by the app.
 - `@permission <kind…>` names the OS permissions a call needs. A kind is the host's (`camera`,
