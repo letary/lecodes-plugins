@@ -29,6 +29,7 @@ let package = Package(
         .library(name: "LeCodesContacts", targets: ["LeCodesContacts"]),
         .library(name: "LeCodesGeolocation", targets: ["LeCodesGeolocation"]),
         .library(name: "LeCodesHealth", targets: ["LeCodesHealth"]),
+        .library(name: "LeCodesIntegrity", targets: ["LeCodesIntegrity"]),
         .library(name: "LeCodesMap", targets: ["LeCodesMap"]),
         .library(name: "LeCodesNativeUI", targets: ["LeCodesNativeUI"]),
         .library(name: "LeCodesPush", targets: ["LeCodesPush"]),
@@ -108,6 +109,12 @@ let package = Package(
             name: "LeCodesHealth",
             dependencies: [.product(name: "LeCodes", package: "lecodes")],
             path: "plugins/health/ios"
+        ),
+        // integrity
+        .target(
+            name: "LeCodesIntegrity",
+            dependencies: [.product(name: "LeCodes", package: "lecodes")],
+            path: "plugins/integrity/ios"
         ),
         // map
         .target(

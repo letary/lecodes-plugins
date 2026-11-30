@@ -207,6 +207,7 @@ export interface CameraView extends View<"camera", CameraParams, CameraEvents> {
 | `calendar` | service | `calendar` | no: a browser has no calendar a page may read or write |
 | `contacts` | service | `contacts` | yes, where the browser has the Contact Picker (Chrome on Android): `pick()` only — a browser has no address book to read |
 | `torch` | service | `torch` | no: a browser lets no page light the torch (a camera stream's `torch` constraint is the camera's, on a few Android browsers) |
+| `integrity` | service | `integrity` | no: a page has no hardware key a platform vouches for. The server's half is the `lecodes-integrity` package (LeCodes core, `tools/integrity`) |
 | `browser` | service + view | `browser`, `webView` | yes: a popup, an iframe (own-origin pages) |
 | `rtc` | service + view | `rtcMedia`, `rtcConnection`, `rtcVideo` | yes: the browser's own WebRTC, held to the profile of tinyrtc (the iOS and Android halves), so a tab calls a phone |
 | `ar` | service | `ar` | yes: WebXR where Chrome has it (ARCore: hit tests, anchors, QR codes — qr-anchor's wasm), else the camera under the scene, turned by the sensors (no planes, no images) |

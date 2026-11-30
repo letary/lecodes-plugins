@@ -1,0 +1,19 @@
+{
+  "id": "integrity",
+  "name": "Integrity",
+  "version": "2.0.0",
+  "sdk": "^2.0.0",
+  "description": "Proof for the app's own server that a request comes from the real app on a genuine device: a hardware key the platform vouches for once (App Attest on iOS, a Play Integrity token naming an Android Keystore key), then signed requests with a counter. The server's side is the lecodes-integrity package. No web half. The app's side is Integrity.",
+  "ios": {
+    "module": "LeCodesIntegrity",
+    "register": "LeCodesIntegrityPlugin"
+  },
+  "android": {
+    "module": "lecodes-integrity",
+    "register": "io.letary.lecodes.plugins.integrity.LeCodesIntegrityPlugin",
+    "dependencies": [
+      "com.google.android.play:integrity:1.4.0"
+    ]
+  },
+  "web": null
+}

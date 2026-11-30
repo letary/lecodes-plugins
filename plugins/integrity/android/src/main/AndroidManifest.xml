@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nothing of the plugin's own: no permission, no component. Play Integrity's library brings its
+     manifest itself (the query of the Play Store's package), and an app with this plugin installs
+     on a device without Google Play — Integrity.register() rejects "unavailable" there. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
