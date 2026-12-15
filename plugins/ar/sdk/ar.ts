@@ -250,7 +250,7 @@ const gridGeometry = (polygon: readonly number[], step = 0.1): Geometry => {
  *  view has a surface and a size — attached by `_presented()`, gone at its first tick. */
 class FirstFrame extends System<"arFirstFrame", ARScene> {
   // a paused game still draws its scene: the wait is not the game's
-  protected override updateWhilePaused = true
+  static override updateWhilePaused = true
   protected override update(): void { this.scene._framed() }
 }
 
