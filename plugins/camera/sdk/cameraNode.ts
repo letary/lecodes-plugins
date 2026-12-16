@@ -1,6 +1,6 @@
 // UICameraNode — the device camera's live preview as a NODE of a screen's layout (contract.d.ts:
 // the host node "camera"): a box sized by its styles like any element, filled by the preview
-// (aspect-fill), with still capture. Drawn on iOS, Android and Web Lite (a <video> over
+// (aspect-fill), with photos and videos. Drawn on iOS, Android and Web Lite (a <video> over
 // getUserMedia); on the web player, desktop and in headless runs an empty box —
 // `UICameraNode.supported` is false there. The fullscreen camera with widgets over it
 // stays `CameraView` (camera.ts).
@@ -20,7 +20,9 @@
 
 import type { File, HostNodeElement } from "lecodes-sdk/plugin"
 import { UICameraNode as UICameraNodeBase, type UICameraNodeStyle } from "./camera.UICamera.gen"
-import type { CameraFacing, CameraFlashMode, CameraOptions } from "./camera"
+import type {
+  CameraFacing, CameraFlashMode, CameraOptions, CameraRecordingEndReason, CameraVideo, CameraVideoOptions, CameraZoomRange,
+} from "./camera"
 
 export type { UICameraNodeStyle }
 
@@ -68,18 +70,54 @@ export interface UICameraNode extends HostNodeElement<UICameraNodeStyle> {
    *  `setFacingMode`: quiet on a camera without it, back with the one that has it. The lamp goes
    *  dark while the node is off screen. */
   setFlashMode(mode: CameraFlashMode): Promise<void>
+  /** The zoom: 1 is the main lens, 2 twice as near, below 1 the ultra-wide. Changed by `setZoom`. */
+  readonly zoom: number
+  /** What the camera shown can zoom: known once it is open (`onZoomRange` says when), `{ min: 1, max: 1 }` before and
+   *  where it cannot. A `min` below 1 means a wide lens: the place for a "0.5×" button. */
+  readonly zoomRange: CameraZoomRange
+  /** Zoom, at once, also while recording; a value out of `zoomRange` is its nearest end. Where the
+   *  phone offers its lenses as one camera the system changes the lens by itself, else the zoom is
+   *  digital. Kept across `setFacingMode`. Call it from a pinch or a slider as often as it moves. */
+  setZoom(zoom: number): Promise<void>
+  /** A camera was opened, the first or after a switch: what it can zoom. */
+  onZoomRange(callback: (range: CameraZoomRange) => void): this
+  /** Record a video of the camera shown, with sound unless `audio: false`. Resolves once it
+   *  records; rejects with `"busy"` when a recording is there already, `"denied"` without the
+   *  microphone permission (asked here), `"failed"` when the preview does not run or the device
+   *  cannot record. Stops on its own after `maxDuration` ms — a minute by default — or when the
+   *  preview leaves the screen: `onRecordingEnded`. The camera cannot be switched meanwhile (`"busy"`). */
+  startRecording(options?: CameraVideoOptions): Promise<void>
+  /** Stop and get the video: `file` (an MP4; on the web a WebM where the browser writes no MP4),
+   *  `mimeType`, `duration` in seconds. Works after the recording stopped on its own too. Rejects
+   *  with `"notRecording"`, or `"failed"` when nothing was encoded. */
+  stopRecording(): Promise<CameraVideo>
+  /** Stop the recording and discard it; nothing happens without one. */
+  cancelRecording(): Promise<void>
+  /** The recording stopped on its own: its limit (`"maxDuration"`), the preview off the screen or
+   *  the camera taken (`"interrupted"`), the encoder (`"failed"`). What was recorded waits for
+   *  `stopRecording()`. */
+  onRecordingEnded(callback: (event: { reason: CameraRecordingEndReason }) => void): this
 }
 
 class CameraNodeElement extends UICameraNodeBase {
   private _errorHeard = false
 
   constructor(options: CameraOptions = {}) {
-    super({ facingMode: options.facingMode ?? "back", flashMode: options.flashMode ?? "off" })
+    super({ facingMode: options.facingMode ?? "back", flashMode: options.flashMode ?? "off", zoom: options.zoom ?? 1 })
+    this._on("zoomRange", (range: CameraZoomRange) => { this._range = range })
     this._on("error", (error: { message: string }) => {
       if (!this._errorHeard) console.error(`UICameraNode: ${error.message}`)
     })
     this.style({ overflow: "hidden" })
   }
+
+  private _range: CameraZoomRange | undefined
+  private _near(zoom: number): number {
+    return this._range ? Math.min(Math.max(zoom, this._range.min), this._range.max) : zoom
+  }
+  get zoomRange(): CameraZoomRange { return this._range ?? { min: 1, max: 1 } }
+  override get zoom(): number { return this._near(super.zoom ?? 1) }
+  override setZoom(zoom: number): Promise<void> { return super.setZoom(this._near(zoom)) }
 
   override onError(callback: (error: { message: string }) => void): this {
     this._errorHeard = true

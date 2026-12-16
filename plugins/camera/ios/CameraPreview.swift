@@ -42,6 +42,9 @@ extension Optional where Wrapped == Facing {
 protocol CameraCode: PluginCode {
     static var failed: Self { get }
     static var unavailable: Self { get }
+    static var busy: Self { get }
+    static var denied: Self { get }
+    static var notRecording: Self { get }
 }
 
 /// Why a camera is not the one shown: the device has none of that facing (nothing changed), or it
@@ -76,8 +79,19 @@ final class CameraPreview: UIView {
     private var started = false
     private var didShutdown = false
 
+    /// The zoom asked for, 1 = the main lens; a camera shows the nearest it can.
+    private var zoom = 1.0
+
+    /// The video being recorded, or recorded and not taken yet (VideoTake.swift). Main thread.
+    private var take: VideoTake?
+
     /// The preview could not start or stopped, as the app reads it (the contract's `error`). Main thread.
     var onError: ((String) -> Void)?
+    /// The zoom the camera just attached can do (the contract's `zoomRange`). On the session queue,
+    /// before the switch that attached it is answered.
+    var onZoomRange: ((ClosedRange<Double>) -> Void)?
+    /// The recording stopped on its own (the contract's `recordingEnded`). Main thread.
+    var onRecordingEnded: ((RecordingEndReason) -> Void)?
 
     // MARK: - Init
 
@@ -105,6 +119,7 @@ final class CameraPreview: UIView {
         // alive until the stop completes, so both dealloc on the session queue — never
         // on main (preview-layer dealloc syncs with the capture pipeline; a collision
         // with an in-flight stop was measured blocking main for 9s in the QR twin).
+        take?.discard()
         Self.stop(session, releasing: previewLayer)
     }
 
@@ -142,6 +157,9 @@ final class CameraPreview: UIView {
     func shutdown() {
         didShutdown = true
         onError = nil
+        onRecordingEnded = nil
+        take?.discard()
+        take = nil
         let preview = previewLayer
         preview?.removeFromSuperlayer()      // pure layer-tree detach — cheap on main
         previewLayer = nil
@@ -149,17 +167,53 @@ final class CameraPreview: UIView {
     }
 
     private func run() {
-        Self.sessionQueue.async { [session, torch] in
+        Self.sessionQueue.async { [session, torch, zoom] in
             if !session.isRunning { session.startRunning() }
             // A session that starts puts its camera's torch out: lit again here.
             Self.light(torch, session)
+            Self.magnify(zoom, session)
         }
+    }
+
+    /// The camera at `position`: the one that spans the phone's lenses where there is one — the
+    /// system then changes the lens by the zoom, the light and the distance — else the main lens.
+    private static func camera(_ position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+        return types.lazy.compactMap { AVCaptureDevice.default($0, for: .video, position: position) }.first
+    }
+
+    /// The device's zoom factor at which the main lens shows: a device counts from its widest lens,
+    /// and where that is the ultra-wide the main one comes in at the first switch-over.
+    private static func mainLens(_ device: AVCaptureDevice) -> Double {
+        guard device.constituentDevices.first?.deviceType == .builtInUltraWideCamera,
+              let factor = device.virtualDeviceSwitchOverVideoZoomFactors.first else { return 1 }
+        return factor.doubleValue
+    }
+
+    /// What the device can do, 1 = the main lens. Beyond 10 a picture is only pixels.
+    private static func zoomRange(_ device: AVCaptureDevice) -> ClosedRange<Double> {
+        let main = mainLens(device)
+        let min = Double(device.minAvailableVideoZoomFactor) / main
+        return min...max(min, Swift.min(Double(device.maxAvailableVideoZoomFactor) / main, 10))
+    }
+
+    /// On the session queue: the session's camera at `zoom`, or the nearest it can.
+    private static func magnify(_ zoom: Double, _ session: AVCaptureSession) {
+        guard let device = device(session), (try? device.lockForConfiguration()) != nil else { return }
+        let range = zoomRange(device)
+        device.videoZoomFactor = CGFloat(min(max(zoom, range.lowerBound), range.upperBound) * mainLens(device))
+        device.unlockForConfiguration()
+    }
+
+    /// The session's camera (its other input is a recording's microphone).
+    private static func device(_ session: AVCaptureSession) -> AVCaptureDevice? {
+        session.inputs.lazy.compactMap { ($0 as? AVCaptureDeviceInput)?.device }.first { $0.hasMediaType(.video) }
     }
 
     /// On the session queue: the torch of the session's camera lit or put out — where it has one,
     /// and the system lets it be lit (not while the LED is too hot).
     private static func light(_ on: Bool, _ session: AVCaptureSession) {
-        guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch else { return }
+        guard let device = device(session), device.hasTorch else { return }
         let mode: AVCaptureDevice.TorchMode = on ? .on : .off
         guard device.torchMode != mode, !on || device.isTorchAvailable else { return }
         guard (try? device.lockForConfiguration()) != nil else { return }
@@ -182,13 +236,15 @@ final class CameraPreview: UIView {
     /// outcome goes to `done`, on the session queue; without one, a problem goes to `onError` on
     /// the main thread.
     private func attach(_ position: AVCaptureDevice.Position, then done: ((CameraProblem?) -> Void)? = nil) {
-        Self.sessionQueue.async { [session, photoOutput, torch, weak self] in
+        Self.sessionQueue.async { [session, photoOutput, torch, zoom, onZoomRange, weak self] in
             // The camera that leaves the session goes dark; the one shown after is lit if it can be.
             Self.light(false, session)
             // Device lookup + input creation negotiate with the camera hardware — the
             // parts that block for hundreds of ms and must stay off the main thread.
             let problem = Self.attach(position, to: session, photoOutput)
+            Self.magnify(zoom, session)
             if session.isRunning { Self.light(torch, session) }
+            if problem == nil, let device = Self.device(session) { onZoomRange?(Self.zoomRange(device)) }
             if let done { return done(problem) }
             if let problem { DispatchQueue.main.async { self?.onError?(problem.message) } }
         }
@@ -197,7 +253,7 @@ final class CameraPreview: UIView {
     /// On the session queue: what went wrong, nil when the camera is attached. A camera the device
     /// lacks, or one that cannot be opened, leaves the session's input as it was.
     private static func attach(_ position: AVCaptureDevice.Position, to session: AVCaptureSession, _ output: AVCapturePhotoOutput) -> CameraProblem? {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
+        guard let device = camera(position) else {
             return .unavailable("no \(position == .front ? "front" : "back") camera on this device")
         }
         guard let input = try? AVCaptureDeviceInput(device: device) else {
@@ -242,7 +298,7 @@ final class CameraPreview: UIView {
         guard started, !didShutdown else {
             let position = mode.position
             Self.sessionQueue.async {
-                let there = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) != nil
+                let there = Self.camera(position) != nil
                 settle(there ? nil : .unavailable("no \(position == .front ? "front" : "back") camera on this device"))
             }
             return
@@ -252,6 +308,8 @@ final class CameraPreview: UIView {
 
     /// `setFacingMode` of both surfaces.
     func setFacingMode<C: CameraCode>(_ mode: CameraFacingMode, _ reply: Reply<Void, C>) {
+        // (the video recorded is of one camera; one recorded already does not hold it)
+        guard mode == facingMode || take == nil || take?.ended == true else { return reply.reject(.busy) }
         setFacingMode(mode) { problem in
             switch problem {
             case nil: reply.resolve()
@@ -284,7 +342,7 @@ final class CameraPreview: UIView {
         }
         let position = facingMode.position
         Self.sessionQueue.async { [weak self] in
-            let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            let device = Self.camera(position)
             let there = mode == .torch ? device?.hasTorch == true : device?.hasFlash == true
             guard there else { return reply.reject(.unavailable) }
             DispatchQueue.main.async {
@@ -292,6 +350,20 @@ final class CameraPreview: UIView {
                 reply.resolve()
             }
         }
+    }
+
+    /// `setZoom` of both surfaces: the zoom asked for; a camera shows the nearest it can.
+    func setZoom(_ zoom: Double, then done: @escaping () -> Void = {}) {
+        self.zoom = zoom
+        Self.sessionQueue.async { [session] in
+            Self.magnify(zoom, session)
+            done()
+        }
+    }
+
+    /// The zoom to start with: nothing once started.
+    func setFirstZoom(_ zoom: Double) {
+        if !started { self.zoom = zoom }
     }
 
     /// The current frame, or nil when there is none to give (not started, no camera, stopped).
@@ -315,6 +387,49 @@ final class CameraPreview: UIView {
         takePhoto { image in
             guard let image, let jpg = image.jpegData(compressionQuality: 0.95) else { return reply.reject(.failed) }
             reply.resolve(PluginFile(data: jpg, name: "image.jpg"))
+        }
+    }
+
+    // MARK: - Video
+
+    /// `startRecording` of both surfaces: the microphone asked for first, when the sound is wanted.
+    func startRecording<C: CameraCode>(_ options: VideoOptions?, _ permissions: Permissions, _ reply: Reply<Void, C>) {
+        guard take == nil else { return reply.reject(.busy) }
+        permissions.ensure(options?.audio == false ? [] : [.microphone]) { [weak self] granted in
+            guard granted else { return reply.reject(.denied) }
+            guard let self, self.started, !self.didShutdown, let window = self.window else { return reply.reject(.failed) }
+            guard self.take == nil else { return reply.reject(.busy) }
+            let take = VideoTake(self.session, Self.sessionQueue)
+            self.take = take
+            take.onEnded = { [weak self] reason in self?.onRecordingEnded?(reason) }
+            let orientation = AVCaptureVideoOrientation(rawValue: window.windowScene?.interfaceOrientation.rawValue ?? 1) ?? .portrait
+            take.start(options, orientation, configured: { [session = self.session, torch = self.torch, zoom = self.zoom] in
+                // A session reconfigured may put the lamp out and the zoom back.
+                Self.light(torch, session)
+                Self.magnify(zoom, session)
+            }, done: { [weak self] records in
+                if records { return reply.resolve() }
+                if self?.take === take { self?.take = nil }
+                reply.reject(.failed)
+            })
+        }
+    }
+
+    /// `stopRecording` of both surfaces.
+    func stopRecording<C: CameraCode>(_ reply: Reply<VideoRecording, C>) {
+        guard let take, take.stoppable else { return reply.reject(.notRecording) }
+        take.stop { [weak self] video in
+            if self?.take === take { self?.take = nil }
+            if let video { reply.resolve(video) } else { reply.reject(.failed) }
+        }
+    }
+
+    /// `cancelRecording` of both surfaces.
+    func cancelRecording<C: CameraCode>(_ reply: Reply<Void, C>) {
+        guard let take else { return reply.resolve() }
+        take.discard { [weak self] in
+            if self?.take === take { self?.take = nil }
+            reply.resolve()
         }
     }
 }

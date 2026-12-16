@@ -3,12 +3,13 @@
   "name": "Camera",
   "version": "2.0.0",
   "sdk": "^2.0.0",
-  "description": "A live camera preview with still capture and a facing-mode switch. The app's side is CameraView().",
+  "description": "A live camera preview with still capture, video recording and a facing-mode switch. The app's side is CameraView().",
   "ios": {
     "module": "LeCodesCamera",
     "register": "LeCodesCameraPlugin",
     "infoPlist": {
-      "NSCameraUsageDescription": "The app uses the camera to take photos."
+      "NSCameraUsageDescription": "The app uses the camera to take photos and videos.",
+      "NSMicrophoneUsageDescription": "The app uses the microphone to record the sound of videos."
     }
   },
   "android": {

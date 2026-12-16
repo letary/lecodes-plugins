@@ -12,12 +12,16 @@
 //  `start()` once, and from then on the camera is open while the surface exists. The permission is
 //  granted before `start()` (the View's by the SDK's prepare path, the node's by its instance).
 //
+//  A video (VideoTake.kt) is one more target of the capture session: the session is configured anew
+//  with the recorder's surface when a recording starts and without it when it ends.
+//
 
 package io.letary.lecodes.plugins.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -26,14 +30,17 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Range
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -52,6 +59,13 @@ class CameraPreview(
     /** The preview could not start or stopped, as the app reads it (the contract's `error`). Main thread. */
     var onError: ((String) -> Unit)? = null
 
+    /** The zoom the camera just opened can do (the contract's `zoomRange`). On the camera's thread,
+     *  before the switch that opened it is answered. */
+    var onZoomRange: ((Range<Float>) -> Unit)? = null
+
+    /** The recording stopped on its own (the contract's `recordingEnded`). Main thread. */
+    var onRecordingEnded: ((RecordingEndReason) -> Unit)? = null
+
     // region Private fields
 
     /** `start()` ran: the camera opens whenever the surface exists. */
@@ -69,6 +83,22 @@ class CameraPreview(
 
     private var currentSurface: Surface? = null
     private var photoCallback: ((ByteArray?) -> Unit)? = null
+
+    /** The zoom asked for, 1 = the main lens; a camera shows the nearest it can. */
+    @Volatile private var zoom = 1f
+    /** What the camera opened can do. */
+    @Volatile private var zoomRange = Range(1f, 1f)
+
+    /** The flash's metering in progress ([meter]): the preview's requests carry it, or a zoom
+     *  written meanwhile would drop it and the photo with it. */
+    @Volatile private var metering: CameraCaptureSession.CaptureCallback? = null
+
+    /** The video being recorded, or recorded and not taken yet (written on the main thread). */
+    @Volatile private var take: VideoTake? = null
+    /** The recorder's surface while the session draws to it. */
+    @Volatile private var videoSurface: Surface? = null
+    /** The session asked for last: the callbacks of one replaced before it was ready are stale. */
+    private val configuring = AtomicInteger()
 
     /** A switch of the camera in flight: settled with null when the new camera's preview runs, with
      *  [FAILED] when it could not be opened (set on the main thread, settled on the camera's). */
@@ -145,16 +175,21 @@ class CameraPreview(
     fun shutdown() {
         didShutdown = true
         onError = null
+        onRecordingEnded = null
         close()
+        take?.discard()
+        take = null
         settleSwitch(FAILED)
     }
 
     /** Switch the camera. [done] hears null once the camera asked for is the one shown (at once
      *  before [start], which opens it, and while there is no surface to show it on), [UNAVAILABLE]
      *  — nothing changed — when the device has no camera of that facing, [FAILED] when it could not
-     *  be opened; on the camera's thread or this one. */
+     *  be opened, [BUSY] — nothing changed — while a video is recorded; on the camera's thread or
+     *  this one. */
     fun cameraSetFacingMode(mode: CameraFacingMode, done: (String?) -> Unit) {
         if (facingMode == mode) return done(null)
+        if (take.let { it != null && it.state != VideoTake.State.ENDED }) return done(BUSY)
         val there = try { getCameraId(mode) != null } catch (e: Exception) { false }
         if (!there) return done(UNAVAILABLE)
         facingMode = mode
@@ -183,14 +218,30 @@ class CameraPreview(
             if (!there) return UNAVAILABLE
         }
         flashMode = mode
-        val surface = currentSurface ?: return null
-        val session = captureSession ?: return null
-        try {
-            session.setRepeatingRequest(previewRequest(surface) ?: return null, null, backgroundHandler)
-        } catch (e: Exception) {
-            // The session is closing (a switch, the surface gone): the next preview reads the mode.
-        }
+        refresh()
         return null
+    }
+
+    /** Zoom: the nearest the camera can show; before [start] the one it opens with. */
+    fun cameraSetZoom(value: Double) {
+        zoom = value.toFloat()
+        refresh()
+    }
+
+    /** The zoom to start with: nothing once started. */
+    fun setFirstZoom(value: Double) {
+        if (!started) zoom = value.toFloat()
+    }
+
+    /** The preview's request anew, with the settings as they are now. */
+    private fun refresh() {
+        val surface = currentSurface ?: return
+        val session = captureSession ?: return
+        try {
+            session.setRepeatingRequest(previewRequest(surface) ?: return, metering, backgroundHandler)
+        } catch (e: Exception) {
+            // The session is closing (a switch, the surface gone): the next preview reads the settings.
+        }
     }
 
     fun takePhoto(callback: (ByteArray?) -> Unit) {
@@ -224,6 +275,7 @@ class CameraPreview(
                         set(CaptureRequest.JPEG_ORIENTATION, orientation)
                         // The flash fires here ("on" / "auto"); a lit torch stays lit through the frame.
                         flash(device.id)
+                        zoom(device.id)
                     }.build()
                 session.capture(captureRequest, null, backgroundHandler)
             } catch (e: Exception) {
@@ -236,6 +288,83 @@ class CameraPreview(
         val fires = (flashMode == FlashMode.ON || flashMode == FlashMode.AUTO) && surface != null &&
             try { hasFlash(device.id) } catch (e: Exception) { false }
         if (fires && surface != null) meter(session, device, surface, shoot) else shoot()
+    }
+
+    /** Record a video of the camera shown. [done] hears null once it records, [BUSY] when a take is
+     *  there already, [FAILED] without a running preview or a recorder; on the camera's thread or
+     *  this one. The microphone's permission is granted before, when the sound is wanted. */
+    fun startRecording(options: VideoOptions?, done: (String?) -> Unit) {
+        if (take != null) return done(BUSY)
+        val surface = currentSurface
+        if (surface == null || captureSession == null || cameraDevice == null || switching.get() != null) return done(FAILED)
+        val video = try {
+            VideoTake(context, options, captureWidth, captureHeight, getJpegOrientation(), started = { video, records ->
+                if (records) done(null)
+                else main.post {
+                    if (take === video) take = null
+                    done(FAILED)
+                }
+            }, onStop = { video, reason ->
+                if (take === video) onCameraThread { if (endSession(video)) ended(video, reason) }
+            })
+        } catch (e: Exception) {
+            return done(FAILED)
+        }
+        take = video
+        // (after a recording still being ended there)
+        onCameraThread { startPreview(surface, video) }
+    }
+
+    /** Stop and take the video: [done] hears it, or why there is none ([NOT_RECORDING], [FAILED]);
+     *  on the camera's thread or this one. */
+    fun stopRecording(done: (VideoRecording?, String?) -> Unit) {
+        val video = take
+        if (video == null || video.state == VideoTake.State.STARTING) return done(null, NOT_RECORDING)
+        take = null
+        onCameraThread {
+            endSession(video)
+            val recording = video.video()
+            done(recording, if (recording == null) FAILED else null)
+        }
+    }
+
+    /** Stop and discard, in any state. */
+    fun cancelRecording(done: () -> Unit) {
+        val video = take ?: return done()
+        take = null
+        onCameraThread {
+            endSession(video)
+            video.discard()
+            done()
+        }
+    }
+
+    /** The camera goes: a video it was recording ends here and waits to be taken. Any thread. */
+    private fun interruptTake() {
+        videoSurface = null
+        val video = take ?: return
+        if (video.end()) ended(video, RecordingEndReason.INTERRUPTED)
+    }
+
+    private fun ended(video: VideoTake, reason: RecordingEndReason) {
+        // (stopped by the app meanwhile: it has the video, nothing to say)
+        main.post { if (take === video) onRecordingEnded?.invoke(if (video.written) reason else RecordingEndReason.FAILED) }
+    }
+
+    /** End [video] and give the session back to the preview: whether it was recording until now. */
+    private fun endSession(video: VideoTake): Boolean {
+        if (video.state == VideoTake.State.ENDED) return false
+        videoSurface = null
+        try { captureSession?.stopRepeating() } catch (e: Exception) {}   // (closing already)
+        val recorded = video.end()
+        currentSurface?.let { startPreview(it) }
+        return recorded
+    }
+
+    /** What blocks (the recorder's stop, reading the file) runs off the main thread — on the
+     *  camera's, or on one of its own when the camera is closed. */
+    private fun onCameraThread(work: () -> Unit) {
+        if (backgroundHandler?.post(work) != true) Thread(work).start()
     }
 
     // endregion
@@ -260,13 +389,18 @@ class CameraPreview(
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
+                    metering = null
+                    zoomRange = try { zoomRangeOf(camera.id) } catch (e: Exception) { Range(1f, 1f) }
+                    onZoomRange?.invoke(zoomRange)
                     startPreview(previewSurface)
                 }
                 override fun onDisconnected(camera: CameraDevice) {
+                    interruptTake()
                     camera.close(); cameraDevice = null
                     report("the camera was taken by another app")
                 }
                 override fun onError(camera: CameraDevice, error: Int) {
+                    interruptTake()
                     camera.close(); cameraDevice = null
                     report("the camera could not be opened (error $error)")
                 }
@@ -294,36 +428,60 @@ class CameraPreview(
         return true
     }
 
-    private fun startPreview(previewSurface: Surface) {
-        val device = cameraDevice ?: return
-        val reader = imageReader ?: return
+    /** Configure the session: the preview, the photos, and [video] when one is to be recorded. A
+     *  camera that cannot feed all three records without [photos] (`takePhoto` fails meanwhile); one
+     *  that cannot record at all ends the take and keeps the preview. */
+    private fun startPreview(previewSurface: Surface, video: VideoTake? = null, photos: Boolean = true) {
+        val device = cameraDevice ?: run { video?.end(); return }
+        val reader = imageReader ?: run { video?.end(); return }
+        val turn = configuring.incrementAndGet()
 
-        @Suppress("DEPRECATION")
-        device.createCaptureSession(
-            listOf(previewSurface, reader.surface),
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    // Built here, not before the session: a flash mode written meanwhile is in it.
-                    try {
-                        session.setRepeatingRequest(previewRequest(previewSurface) ?: return, null, backgroundHandler)
-                        settleSwitch(null)   // the camera asked for is the one shown
-                    } catch (e: Exception) {
-                        report("the camera preview could not start")
-                    }
+        fun refused() {
+            if (turn != configuring.get() || cameraDevice !== device) { video?.end(); return }
+            if (video == null) return report("the camera preview could not start")
+            if (photos) return startPreview(previewSurface, video, photos = false)
+            video.end()
+            startPreview(previewSurface)
+        }
+
+        val callback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (turn != configuring.get()) { video?.end(); return }
+                captureSession = session
+                videoSurface = video?.surface
+                // Built here, not before the session: a flash mode written meanwhile is in it.
+                try {
+                    session.setRepeatingRequest(previewRequest(previewSurface) ?: return, null, backgroundHandler)
+                    settleSwitch(null)   // the camera asked for is the one shown
+                } catch (e: Exception) {
+                    return refused()
                 }
-                override fun onConfigureFailed(session: CameraCaptureSession) { report("the camera preview could not start") }
-            },
-            backgroundHandler
-        )
+                // Cancelled meanwhile, or the recorder would not start: the preview alone.
+                if (video != null && !video.begin()) {
+                    videoSurface = null
+                    startPreview(previewSurface)
+                }
+            }
+            override fun onConfigureFailed(session: CameraCaptureSession) = refused()
+        }
+        val targets = listOfNotNull(previewSurface, if (photos) reader.surface else null, video?.surface)
+        try {
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(targets, callback, backgroundHandler)
+        } catch (e: Exception) {
+            refused()
+        }
     }
 
     /** The preview's repeating request, the flash mode in it; null without a camera open. */
     private fun previewRequest(previewSurface: Surface): CaptureRequest? {
         val device = cameraDevice ?: return null
-        return device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        val video = videoSurface
+        return device.createCaptureRequest(if (video == null) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(previewSurface)
+            video?.let { addTarget(it) }
             flash(device.id)
+            zoom(device.id)
         }.build()
     }
 
@@ -341,23 +499,41 @@ class CameraPreview(
         }
     }
 
+    /** The zoom in a request of the camera [cameraId]: the system's ratio, which changes the lens of a
+     *  camera that has several; before Android 11 the middle of the sensor. */
+    private fun CaptureRequest.Builder.zoom(cameraId: String) {
+        val ratio = zoomRange.clamp(zoom)
+        val of = cameraManager.getCameraCharacteristics(cameraId)
+        if (Build.VERSION.SDK_INT >= 30 && of.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null) {
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
+            return
+        }
+        val sensor = of.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val w = (sensor.width() / ratio).roundToInt()
+        val h = (sensor.height() / ratio).roundToInt()
+        val x = (sensor.width() - w) / 2
+        val y = (sensor.height() - h) / 2
+        set(CaptureRequest.SCALER_CROP_REGION, Rect(x, y, x + w, y + h))
+    }
+
     /** The flash's metering before a photo it may fire in (the AE precapture sequence): the
      *  pre-flash comes, the exposure settles under it, then [shoot] runs — on the camera's thread.
      *  A camera that reports no exposure state, or never enters the sequence, is not waited for. */
     private fun meter(session: CameraCaptureSession, device: CameraDevice, surface: Surface, shoot: () -> Unit) {
         val began = SystemClock.elapsedRealtime()
         val done = AtomicBoolean(false)
-        var metering = false   // the pre-flash was seen (read and written on the camera's thread)
+        var flashed = false   // the pre-flash was seen (read and written on the camera's thread)
         val watch = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 if (done.get()) return
                 val state = result.get(CaptureResult.CONTROL_AE_STATE)
                 val waited = SystemClock.elapsedRealtime() - began
-                if (state == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) metering = true
+                if (state == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) flashed = true
                 val settled = state == null ||
-                    (metering && state != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) ||
-                    (!metering && waited > 1000) || waited > 3000
+                    (flashed && state != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) ||
+                    (!flashed && waited > 1000) || waited > 3000
                 if (!settled || !done.compareAndSet(false, true)) return
+                metering = null
                 // (the watch goes: the preview's request again, without a callback)
                 try { previewRequest(surface)?.let { s.setRepeatingRequest(it, null, backgroundHandler) } } catch (e: Exception) {}
                 shoot()
@@ -367,17 +543,23 @@ class CameraPreview(
             val trigger = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
                 flash(device.id)
+                zoom(device.id)
                 set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
             }.build()
             val preview = previewRequest(surface) ?: throw IllegalStateException("no camera")
+            metering = watch
             session.setRepeatingRequest(preview, watch, backgroundHandler)
             session.capture(trigger, null, backgroundHandler)
         } catch (e: Exception) {
+            metering = null
             if (done.compareAndSet(false, true)) shoot()
         }
     }
 
     private fun closeCamera() {
+        // (the camera draws no more to a recorder about to stop)
+        if (videoSurface != null) try { captureSession?.stopRepeating() } catch (e: Exception) {}
+        interruptTake()
         captureSession?.close(); captureSession = null
         cameraDevice?.close();   cameraDevice = null
         imageReader?.close();    imageReader = null
@@ -387,15 +569,25 @@ class CameraPreview(
 
     // region Helpers
 
+    /** The camera of that facing: of several the one with the widest view — the camera that spans the
+     *  phone's lenses, where the maker shows it to apps — else the first, the main lens. */
     private fun getCameraId(mode: CameraFacingMode): String? {
         val facing = if (mode == CameraFacingMode.FRONT)
             CameraCharacteristics.LENS_FACING_FRONT
         else
             CameraCharacteristics.LENS_FACING_BACK
-        return cameraManager.cameraIdList.firstOrNull { id ->
+        return cameraManager.cameraIdList.filter { id ->
             cameraManager.getCameraCharacteristics(id)
                 .get(CameraCharacteristics.LENS_FACING) == facing
-        }
+        }.minByOrNull { zoomRangeOf(it).lower }
+    }
+
+    /** What the camera can do, 1 = its main lens. Beyond 10 a picture is only pixels. */
+    private fun zoomRangeOf(cameraId: String): Range<Float> {
+        val of = cameraManager.getCameraCharacteristics(cameraId)
+        val range = (if (Build.VERSION.SDK_INT >= 30) of.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null)
+            ?: Range(1f, maxOf(1f, of.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f))
+        return if (range.upper > 10f && range.lower < 10f) Range(range.lower, 10f) else range
     }
 
     private fun hasFlash(cameraId: String): Boolean =
@@ -454,6 +646,8 @@ class CameraPreview(
          *  changed); it could not be opened. The contract's codes. */
         const val UNAVAILABLE = "unavailable"
         const val FAILED = "failed"
+        const val BUSY = "busy"
+        const val NOT_RECORDING = "notRecording"
 
         private val main by lazy { Handler(Looper.getMainLooper()) }
     }
