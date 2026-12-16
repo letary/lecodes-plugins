@@ -1,0 +1,16 @@
+{
+  "id": "screen-recorder",
+  "name": "Screen Recorder",
+  "version": "2.0.0",
+  "sdk": "^2.0.0",
+  "description": "A video of the app's own screen, to a file: a clip of a game to share, a bug to show (ReplayKit on iOS, MediaProjection with a foreground service on Android). No web half. The app's side is ScreenRecorder.",
+  "ios": {
+    "module": "LeCodesScreenRecorder",
+    "register": "LeCodesScreenRecorderPlugin"
+  },
+  "android": {
+    "module": "lecodes-screen-recorder",
+    "register": "io.letary.lecodes.plugins.screenrecorder.LeCodesScreenRecorderPlugin"
+  },
+  "web": null
+}

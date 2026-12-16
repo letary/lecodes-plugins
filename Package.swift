@@ -35,6 +35,7 @@ let package = Package(
         .library(name: "LeCodesPush", targets: ["LeCodesPush"]),
         .library(name: "LeCodesQRScanner", targets: ["LeCodesQRScanner"]),
         .library(name: "LeCodesRtc", targets: ["LeCodesRtc"]),
+        .library(name: "LeCodesScreenRecorder", targets: ["LeCodesScreenRecorder"]),
         .library(name: "LeCodesSpeech", targets: ["LeCodesSpeech"]),
         .library(name: "LeCodesTorch", targets: ["LeCodesTorch"]),
     ],
@@ -147,6 +148,12 @@ let package = Package(
             path: "plugins/rtc/ios"
         ),
         .binaryTarget(name: "TinyRTCCore", path: "plugins/rtc/binaries/ios/TinyRTCCore.xcframework"),
+        // screen-recorder
+        .target(
+            name: "LeCodesScreenRecorder",
+            dependencies: [.product(name: "LeCodes", package: "lecodes")],
+            path: "plugins/screen-recorder/ios"
+        ),
         // speech
         .target(
             name: "LeCodesSpeech",
