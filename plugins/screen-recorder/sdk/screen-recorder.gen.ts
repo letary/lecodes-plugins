@@ -14,7 +14,8 @@ const _toScreenRecording = (w: any): ScreenRecording => ({ ...w, file: _toFile(w
 // ---- the wire, call by call ----------------------------------------------------------------------
 
 /** Ask the user and start recording. Settles when it records. `busy`: a recording is there already
- *  (stop or cancel it first), or the user is being asked. `denied`: the user refused.
+ *  (stop or cancel it first), or the user is being asked. `denied`: the user refused
+ *  (with `audio` on Android: the screen, or the microphone permission the sound takes).
  *  `unavailable`: the system does not record now (iOS: screen mirroring, a restriction). `failed`:
  *  anything else.
  *  Rejects with "busy" / "denied" / "unavailable" / "failed". */
@@ -47,7 +48,8 @@ export class ScreenRecorderBase extends ServiceChannel<ScreenRecorderEvents> {
   constructor(params: ScreenRecorderParams = {}) { super("ScreenRecorder", NAME, params) }
 
   /** Ask the user and start recording. Settles when it records. `busy`: a recording is there already
-   *  (stop or cancel it first), or the user is being asked. `denied`: the user refused.
+   *  (stop or cancel it first), or the user is being asked. `denied`: the user refused
+   *  (with `audio` on Android: the screen, or the microphone permission the sound takes).
    *  `unavailable`: the system does not record now (iOS: screen mirroring, a restriction). `failed`:
    *  anything else.
    *  Rejects with "busy" / "denied" / "unavailable" / "failed". */

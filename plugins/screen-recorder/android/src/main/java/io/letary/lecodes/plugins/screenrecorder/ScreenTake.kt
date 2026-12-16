@@ -7,6 +7,9 @@
 //  something moves, at three times the bitrate asked for — and none while the screen stands still,
 //  and a MediaRecorder neither drops the first nor counts the time of the second.
 //
+//  The sound (SoundTrack.kt), when it is wanted, is a second track written by a thread of its own.
+//  Both tracks have to be in the file before either is written, and both count from the first frame.
+//
 //  The picture keeps the size it began with: a turned device is fitted into it by the display. Made
 //  and called on the main thread, but `end`, which blocks while the file is finished.
 //
@@ -50,10 +53,18 @@ internal class ScreenTake(
     private var surface: Surface? = null
     private var display: VirtualDisplay? = null
     private var writing: Thread? = null
+    private var sound: SoundTrack? = null
     @Volatile private var over = false
+
+    // The file, shared by the threads that write it (its lock):
+    private val lock = Object()
+    private var tracksMissing = 1
+    /** Nothing more can be written: the threads that wait for the other track give up. */
+    private var broken = false
 
     // The writing thread's, read when it is done (µs; the first frame is 0):
     private var track = -1
+    /** The first frame's time, by the clock of System.nanoTime. */
     private var first = -1L
     private var last = 0L
     /** When the last frame came, by System.nanoTime. */
@@ -91,6 +102,10 @@ internal class ScreenTake(
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = codec.createInputSurface().also { this.surface = it }
             val muxer = MediaMuxer(file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { this.muxer = it }
+            if (options?.audio == true && Build.VERSION.SDK_INT >= 29) {
+                sound = SoundTrack(projection, this)
+                tracksMissing = 2
+            }
             codec.start()
             writing = thread(name = "lecodes-screen-recorder") { write(codec, muxer) }
 
@@ -100,6 +115,7 @@ internal class ScreenTake(
                 "lecodes-screen-recorder", width, height, metrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null,
             ) ?: throw IllegalStateException("no virtual display")
+            sound?.start()
             main.postDelayed(limit, (options?.maxDuration ?: 60_000.0).coerceAtLeast(1.0).toLong())
         } catch (e: Exception) {
             discard()
@@ -114,14 +130,13 @@ internal class ScreenTake(
             while (true) {
                 val index = codec.dequeueOutputBuffer(info, 100_000)
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    track = muxer.addTrack(codec.outputFormat)
-                    muxer.start()
+                    track = addTrack(codec.outputFormat)
                 }
                 if (index < 0) continue
                 // (the codec's config is in the track's format already)
                 val frame = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
-                if (frame && track >= 0) {
-                    if (first < 0) first = info.presentationTimeUs
+                if (frame && track >= 0) synchronized(lock) {
+                    if (first < 0) { first = info.presentationTimeUs; lock.notifyAll() }
                     info.presentationTimeUs -= first
                     last = info.presentationTimeUs
                     lastAt = System.nanoTime()
@@ -132,10 +147,42 @@ internal class ScreenTake(
                 if (end) return
             }
         } catch (e: Exception) {
-            // The encoder or the disk: what is written so far is kept (nobody hears this in `end`).
-            main.post { wantsStop(this, ScreenRecordingEndReason.FAILED) }
+            fail()
         }
     }
+
+    /** A track of the file; returns when every track is there and the file is open. Throws when the
+     *  recording is over before that. */
+    fun addTrack(format: MediaFormat): Int = synchronized(lock) {
+        val muxer = muxer ?: throw IllegalStateException("no file")
+        val track = muxer.addTrack(format)
+        if (--tracksMissing == 0) { muxer.start(); lock.notifyAll() }
+        while (tracksMissing > 0) {
+            if (broken) throw IllegalStateException("the recording is over")
+            lock.wait(100)
+        }
+        track
+    }
+
+    /** A sample of the sound, its time by the clock of System.nanoTime (µs): it waits for the first
+     *  frame, and what was heard before that is dropped. */
+    fun writeSound(track: Int, data: ByteBuffer, info: MediaCodec.BufferInfo) = synchronized(lock) {
+        while (first < 0) {
+            if (broken) throw IllegalStateException("the recording is over")
+            lock.wait(100)
+        }
+        info.presentationTimeUs -= first
+        if (info.presentationTimeUs >= 0) muxer?.writeSampleData(track, data, info)
+    }
+
+    /** An encoder or the disk failed: what is written so far is kept. From a writing thread (nobody
+     *  hears it in `end`). */
+    fun fail() {
+        giveUp()
+        main.post { wantsStop(this, ScreenRecordingEndReason.FAILED) }
+    }
+
+    private fun giveUp() = synchronized(lock) { broken = true; lock.notifyAll() }
 
     /** Whether the app is in front: when it is not the picture stands still — the system already shows
      *  something else (the way to the launcher). Main thread. */
@@ -149,13 +196,18 @@ internal class ScreenTake(
         over = true
         main.removeCallbacks(limit)
         val now = System.nanoTime()
+        sound?.stop()
         try { codec?.signalEndOfInputStream() } catch (e: Exception) {}   // (failed already)
         writing?.join(3000)
-        written = try { close(now) } catch (e: Exception) { false }
+        giveUp()   // (the sound of a recording without a frame waits for one)
+        sound?.join(1000)
+        if (sound?.isAlive == true) { sound?.cut(); sound?.join(500) }   // (stuck: its tail is lost, not the video)
+        written = try { synchronized(lock) { close(now) } } catch (e: Exception) { false }
         projection.unregisterCallback(callback)
         display?.release()
         try { codec?.stop() } catch (e: Exception) {}
         codec?.release()
+        sound?.release()
         surface?.release()
         try { muxer?.release() } catch (e: Exception) {}
         projection.stop()

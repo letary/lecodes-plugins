@@ -27,6 +27,8 @@ class ScreenRecorderParams {
 }
 
 data class ScreenRecordOptions(
+    /** Record the app's own sound too. Default false. */
+    val audio: Boolean? = null,
     /**
      * Stop on its own after this many ms: `ended` fires with "maxDuration", `stop()` then returns the
      * video. Default 60000.
@@ -37,14 +39,16 @@ data class ScreenRecordOptions(
         internal fun read(r: PackedReader): ScreenRecordOptions? {
             val n = r.beginObject()
             if (n < 0) return null
-            var m0: Double? = null
+            var m0: Boolean? = null
+            var m1: Double? = null
             repeat(n) {
                 when (r.key()) {
-                    "maxDuration" -> if (r.isNull()) r.skip() else m0 = r.f64() ?: return null
+                    "audio" -> if (r.isNull()) r.skip() else m0 = r.bool() ?: return null
+                    "maxDuration" -> if (r.isNull()) r.skip() else m1 = r.f64() ?: return null
                     else -> r.skip()
                 }
             }
-            return ScreenRecordOptions(maxDuration = m0)
+            return ScreenRecordOptions(audio = m0, maxDuration = m1)
         }
     }
 }
@@ -111,7 +115,8 @@ class ScreenRecorderEvents(private val channel: PluginEmit) {
 interface ScreenRecorderPlugin {
     /**
      * Ask the user and start recording. Settles when it records. `busy`: a recording is there already
-     * (stop or cancel it first), or the user is being asked. `denied`: the user refused.
+     * (stop or cancel it first), or the user is being asked. `denied`: the user refused
+     * (with `audio` on Android: the screen, or the microphone permission the sound takes).
      * `unavailable`: the system does not record now (iOS: screen mirroring, a restriction). `failed`:
      * anything else.
      * Rejects with BUSY / DENIED / UNAVAILABLE / FAILED.

@@ -15,19 +15,29 @@ public struct ScreenRecorderParams {
 }
 
 public struct ScreenRecordOptions {
+    /// Record the app's own sound too. Default false.
+    public var audio: Bool?
     /// Stop on its own after this many ms: `ended` fires with "maxDuration", `stop()` then returns the
     /// video. Default 60000.
     public var maxDuration: Double?
 
-    public init(maxDuration: Double? = nil) {
+    public init(audio: Bool? = nil, maxDuration: Double? = nil) {
+        self.audio = audio
         self.maxDuration = maxDuration
     }
 
     init?(wire: WireIn) {
         guard wire.isObject else { return nil }
-        let m0 = wire["maxDuration", 0]
+        let m0 = wire["audio", 0]
         if m0.isPresent {
-            guard let v = m0.f64 else { return nil }
+            guard let v = m0.bool else { return nil }
+            self.audio = v
+        } else {
+            self.audio = nil
+        }
+        let m1 = wire["maxDuration", 1]
+        if m1.isPresent {
+            guard let v = m1.f64 else { return nil }
             self.maxDuration = v
         } else {
             self.maxDuration = nil
@@ -97,7 +107,8 @@ public struct ScreenRecorderEvents {
 /// once, now or later, from any thread.
 public protocol ScreenRecorderPlugin: AnyObject {
     /// Ask the user and start recording. Settles when it records. `busy`: a recording is there already
-    /// (stop or cancel it first), or the user is being asked. `denied`: the user refused.
+    /// (stop or cancel it first), or the user is being asked. `denied`: the user refused
+    /// (with `audio` on Android: the screen, or the microphone permission the sound takes).
     /// `unavailable`: the system does not record now (iOS: screen mirroring, a restriction). `failed`:
     /// anything else.
     /// Rejects with .busy / .denied / .unavailable / .failed.

@@ -20,7 +20,8 @@ export type { ScreenRecordOptions, ScreenRecording, ScreenRecordingEndReason }
  * share(file)
  * ```
  *
- * iOS records the app with its sound; Android the picture alone, and asks before every recording.
+ * The picture alone; `audio: true` adds the app's own sound (never the microphone) — on Android 10+,
+ * which asks for the microphone permission for it. Android asks before every recording.
  */
 // PURE IIFE so an app that never names ScreenRecorder carries none of the plugin.
 export const ScreenRecorder: {
@@ -28,8 +29,9 @@ export const ScreenRecorder: {
    *  headless runs and in a shell built without the plugin. */
   readonly supported: boolean
   /** Ask the user — the system's own dialog — and start recording; resolves once it records. Stops
-   *  on its own after `maxDuration` ms, a minute by default (`onEnded`). Rejects "denied" (the user
-   *  refused), "busy" (a recording is there already), "unavailable" (no service on this host, or the
+   *  on its own after `maxDuration` ms, a minute by default (`onEnded`). `audio: true` records the app's
+   *  sound too; Android asks for the microphone permission then. Rejects "denied" (the user
+   *  refused either), "busy" (a recording is there already), "unavailable" (no service on this host, or the
    *  system does not record now), "failed". */
   start(options?: ScreenRecordOptions): Promise<void>
   /** Stop and get the video: `file` (an MP4), `mimeType`, `duration` in seconds. Works after the

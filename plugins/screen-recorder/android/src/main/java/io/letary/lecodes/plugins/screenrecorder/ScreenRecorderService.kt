@@ -2,7 +2,8 @@
 //  ScreenRecorderService.kt — lecodes-plugins/screen-recorder
 //
 //  The service's calls (ScreenRecorder.gen.kt, from contract.d.ts), on the main thread. A start is
-//  three steps, each waiting for the one before, as the system demands: the user's consent (its own
+//  a few steps, each waiting for the one before, as the system demands: the microphone permission when
+//  the sound is wanted (the system lends the app's own sound for it), the user's consent (its own
 //  dialog, started for a result from a fragment of the host's activity), the foreground service
 //  (ScreenCaptureService), the recording (ScreenTake). A consent is good for one recording.
 //  A recording ends when the app leaves the screen (and shows nothing new from the moment it is on
@@ -18,12 +19,14 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import io.letary.lecodes.LecodesEngine
+import io.letary.lecodes.services.Permissions
 import io.letary.lecodes.services.Reply
 import io.letary.lecodes.services.resolve
 import java.util.concurrent.Executors
@@ -69,19 +72,30 @@ internal class ScreenRecorderService(
 
     override fun start(options: ScreenRecordOptions?, reply: Reply<Unit, ScreenRecorderCode>) {
         if (starting != null || take != null || ConsentFragment.asking) return reply.reject(ScreenRecorderCode.BUSY)
-        val activity = engine.getActivity() ?: return reply.reject(ScreenRecorderCode.FAILED)
-        val fm = activity.supportFragmentManager
-        // No fragment is added once the activity saved its state (the app is in the background).
-        if (activity.isFinishing || activity.isDestroyed || fm.isStateSaved) return reply.reject(ScreenRecorderCode.FAILED)
-        val fragment = fm.findFragmentByTag(ConsentFragment.TAG) as? ConsentFragment
-            ?: ConsentFragment().also { fm.beginTransaction().add(it, ConsentFragment.TAG).commitNow() }
-
         val turn = Any()
         starting = turn
+        val kinds = if (options?.audio == true && Build.VERSION.SDK_INT >= 29) listOf(Permissions.Kind.MICROPHONE) else emptyList()
+        engine.permissions.ensure(kinds) { granted ->
+            when {
+                starting !== turn -> reply.reject(ScreenRecorderCode.FAILED)   // cancelled under the dialog
+                granted -> ask(turn, options, reply)
+                else -> { starting = null; reply.reject(ScreenRecorderCode.DENIED) }
+            }
+        }
+    }
+
+    /** The system's dialog, then the service and the recording. */
+    private fun ask(turn: Any, options: ScreenRecordOptions?, reply: Reply<Unit, ScreenRecorderCode>) {
         fun fail(code: ScreenRecorderCode) {
             if (starting === turn) starting = null
             reply.reject(code)
         }
+        val activity = engine.getActivity() ?: return fail(ScreenRecorderCode.FAILED)
+        val fm = activity.supportFragmentManager
+        // No fragment is added once the activity saved its state (the app is in the background).
+        if (activity.isFinishing || activity.isDestroyed || fm.isStateSaved) return fail(ScreenRecorderCode.FAILED)
+        val fragment = fm.findFragmentByTag(ConsentFragment.TAG) as? ConsentFragment
+            ?: ConsentFragment().also { fm.beginTransaction().add(it, ConsentFragment.TAG).commitNow() }
         val consent = { result: Int, data: Intent? ->
             when {
                 starting !== turn -> reply.reject(ScreenRecorderCode.FAILED)   // cancelled under the dialog

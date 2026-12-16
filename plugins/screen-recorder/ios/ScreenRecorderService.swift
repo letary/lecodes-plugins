@@ -2,8 +2,8 @@
 //  ScreenRecorderService.swift — lecodes-plugins/screen-recorder
 //
 //  The service and ONE recording of the screen (ScreenTake), from `start` to the file taken or
-//  discarded. ReplayKit's in-app capture (startCapture) hands over the frames and the app's sound,
-//  and a writer of our own (ScreenWriter.swift) makes the .mp4 — not startRecording /
+//  discarded. ReplayKit's in-app capture (startCapture) hands over the frames and the app's sound
+//  (dropped by the writer when it is not wanted), and a writer of our own (ScreenWriter.swift) makes the .mp4 — not startRecording /
 //  stopRecording(withOutput:): when the SYSTEM ends a recording (the red status bar, the app sent
 //  away) only our own writer still has what was recorded, and the contract keeps it. The microphone
 //  stays off.
@@ -37,7 +37,7 @@ final class ScreenRecorderService: ScreenRecorderPlugin {
         guard take == nil, ScreenTake.holder == nil, !recorder.isRecording else { return reply.reject(.busy) }
         // (screen mirroring, a restriction)
         guard recorder.isAvailable else { return reply.reject(.unavailable) }
-        let take = ScreenTake(limit: max(1, options?.maxDuration ?? 60_000) / 1000)
+        let take = ScreenTake(limit: max(1, options?.maxDuration ?? 60_000) / 1000, sound: options?.audio == true)
         self.take = take
         take.onEnded = { [events] reason in events.ended(reason: reason) }
         take.start { [weak self] code in
@@ -81,7 +81,7 @@ final class ScreenTake: NSObject, RPScreenRecorderDelegate {
     var onEnded: ((ScreenRecordingEndReason) -> Void)?
 
     private let recorder = RPScreenRecorder.shared()
-    private let writer = ScreenWriter()
+    private let writer: ScreenWriter
     private let limit: TimeInterval
     private var state = State.asking
     private var discarded = false
@@ -94,8 +94,9 @@ final class ScreenTake: NSObject, RPScreenRecorderDelegate {
     private var timer: Timer?
     private var background: NSObjectProtocol?
 
-    init(limit: TimeInterval) {
+    init(limit: TimeInterval, sound: Bool) {
         self.limit = limit
+        writer = ScreenWriter(sound: sound)
         super.init()
     }
 

@@ -2,7 +2,7 @@
 //  ScreenWriter.swift — lecodes-plugins/screen-recorder
 //
 //  ONE .mp4 from the capture's sample buffers (AVAssetWriter): H.264 at about 6 Mbit/s with the
-//  longer side at most 1920, and the app's sound as AAC. Plain CMSampleBuffers in, so it is tried
+//  longer side at most 1920, and, when it is wanted, the app's sound as AAC. Plain CMSampleBuffers in, so it is tried
 //  without ReplayKit too.
 //
 //  The size is the first frame's (scaled down, even): a frame of another size later (a rotation) is
@@ -27,6 +27,10 @@ final class ScreenWriter {
     var onFailure: (() -> Void)?
 
     private let queue = DispatchQueue(label: "lecodes.screen-recorder.writer")
+    /// The file has a track of the sound.
+    private let sound: Bool
+
+    init(sound: Bool) { self.sound = sound }
 
     // The queue's:
     private var writer: AVAssetWriter?
@@ -77,7 +81,7 @@ final class ScreenWriter {
             let (writer, video, audio, newest) = (self.writer, self.video, self.audio, self.newest)
             (self.writer, self.video, self.audio, self.newest) = (nil, nil, nil, nil)
             let end = last.isNumeric ? last + CMTime(seconds: ProcessInfo.processInfo.systemUptime - lastAt, preferredTimescale: 1_000_000_000) : first
-            guard keep, let writer, let video, let audio, writer.status == .writing, end > first else {
+            guard keep, let writer, let video, writer.status == .writing, end > first else {
                 if writer?.status == .writing { writer?.cancelWriting() }
                 try? FileManager.default.removeItem(at: url)
                 return done(nil)
@@ -85,7 +89,7 @@ final class ScreenWriter {
             // (an append to an input that is not ready raises: the tail is lost then, not the app)
             if let newest, end > lastFrame, video.isReadyForMoreMediaData, let held = Self.retimed(newest, end) { video.append(held) }
             video.markAsFinished()
-            audio.markAsFinished()
+            audio?.markAsFinished()
             writer.endSession(atSourceTime: end)
             let seconds = (end - first).seconds
             writer.finishWriting { [url] in
@@ -119,16 +123,21 @@ final class ScreenWriter {
         ])
         video.expectsMediaDataInRealTime = true
         video.transform = Self.upright(sample)
-        let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 44_100,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 128_000,
-        ])
-        audio.expectsMediaDataInRealTime = true
-        guard writer.canAdd(video), writer.canAdd(audio) else { return false }
+        guard writer.canAdd(video) else { return false }
         writer.add(video)
-        writer.add(audio)
+        var audio: AVAssetWriterInput?
+        if sound {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 44_100,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000,
+            ])
+            input.expectsMediaDataInRealTime = true
+            guard writer.canAdd(input) else { return false }
+            writer.add(input)
+            audio = input
+        }
         // The index at the front: a shared clip starts playing before it is all downloaded.
         writer.shouldOptimizeForNetworkUse = true
         guard writer.startWriting() else { return false }
